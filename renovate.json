@@ -1,5 +1,6 @@
 {
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "prConcurrentLimit": 0,
   "extends": [
     "github>mrsimpson/renovate-config"
   ],
@@ -37,7 +38,8 @@
         "at any time"
       ],
       "minimumReleaseAge": null,
-      "automerge": true
+      "automerge": true,
+      "prPriority": 10
     },
     {
       "description": "agentic-office hub: new releases are frequent and should be installed soon, automatically. Merging deploys it; a bad release is undone by reverting the tag. After the rollout the smoke job of deploy-apps.yml checks the hub (there is no black-box test before the merge yet: homelab#100). Own group and any time: the shared preset groups patches into one PR scheduled for Saturday mornings (github>mrsimpson/renovate-config), which held 0.4.1 back.",
@@ -52,7 +54,8 @@
       "groupName": "agentic-office hub",
       "schedule": [
         "at any time"
-      ]
+      ],
+      "prPriority": 10
     },
     {
       "description": "Upstream opencode, the base of apps/opencode/docker (dockerfile manager): new releases at any time, a day after publication; non-major updates are merged automatically by the shared preset. The merge builds opencode-dev, which the own-image rule then rolls out.",
