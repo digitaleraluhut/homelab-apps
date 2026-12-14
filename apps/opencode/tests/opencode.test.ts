@@ -52,7 +52,7 @@ describe('opencode plugins', () => {
   });
 
   it('keeps the local-ai provider and model', () => {
-    expect(config.model).toBe('local-ai/qwen3.6-35b-a3b');
+    expect(config.model).toBe('local-ai/qwen4-35b-a3b');
     expect(config.provider['local-ai'].options.baseURL).toBe('http://flinker:8080/v1');
   });
 });
