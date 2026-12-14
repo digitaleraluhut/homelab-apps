@@ -3,9 +3,7 @@
 Upstream [opencode](https://github.com/anomalyco/opencode) v2 web UI: one persistent instance behind OAuth2-Proxy (group `developers`),
 independent of `apps/opencode-router` and namespace `code`.
 
-## Upstream facts
-
-- **opencode 2.x** — source: <https://github.com/anomalyco/opencode>. Open source, no pull secret.
+- **opencode 2.x** — source: github.com/anomalyco/opencode. Open source, no pull secret.
 - **Local-ai router** — at `http://flinker:8080/v1` (OpenAI-compatible). The `/v1/models` endpoint
   returns every preset model with its status (`loaded` or `unloaded`) and loads them on request;
   the stack fetches it at deploy time (see `src/models.ts`).
