@@ -8,6 +8,7 @@ import {
   createHomelabContextFromStack,
 } from '@mrsimpson/homelab-core-components';
 import * as k8s from '@pulumi/kubernetes';
+import { discoverModels } from './models';
 
 // ---------------------------------------------------------------------------
 // opencode v2 (upstream release). Independent of namespace `code` (opencode-router).
@@ -37,9 +38,13 @@ const storageSize = cfg.get('storageSize') ?? '5Gi';
 // starts there, so its web UI opens in that directory (owner, 2026-11-25).
 const projectsSize = cfg.get('projectsSize') ?? '20Gi';
 const PROJECTS_DIR = `${DATA_DIR}/home/projects`; // HOME is ${DATA_DIR}/home
-// local-ai router (OpenAI-compatible); only the resident models answer (see wiki: local-ai-services).
+// local-ai router (OpenAI-compatible); the /v1/models endpoint lists preset models with their
+// status (loaded/unloaded) and loads them on request (see wiki: local-ai-services).
 const llmBaseUrl = cfg.get('llmBaseUrl') ?? 'http://flinker:8080/v1';
-const model = cfg.get('model') ?? 'qwen3.6-35b-a3b';
+const model = cfg.get('model') ?? 'qwen4-35b-a3b';
+// Comma-separated list of model IDs to exclude from the discovered list (default: embedding model
+// bge-m3; add more if the router serves models opencode should not use).
+const opencodeExcludeModels = cfg.get('excludeModels') ?? 'bge-m3';
 const appDomain = pulumi.interpolate`${domainPrefix}.${domain}`;
 // opencode 2.x always protects its server with a password (browsers sign in once per device
 // with a pairing link, sessions last 30 days). Fixed here, so it is not printed to the log and
@@ -62,26 +67,30 @@ const PLUGINS = [
   '@codemcp/workflows-opencode@6.25.0',
   'opencode-antigravity-auth@2.1.2',
 ];
-const opencodeConfig = JSON.stringify({
-  $schema: 'https://opencode.ai/config.json',
-  plugins: PLUGINS,
-  // The workflow agent (config/agents/workflow.md); the workflows plugin switches domains itself.
-  default_agent: 'workflow',
-  // opencode 2 creates worktrees itself ("New worktree", "Move session to worktree"). Without this
-  // setting they go to the server's data directory (/data/share/opencode/worktree/<project>), i.e. onto
-  // the small, backed-up config volume. Here: next to the projects, on opencode-projects (docs: config.mdx,
-  // "Worktrees"; `~/` resolves against HOME).
-  worktree: { directory: '~/projects/.worktrees' },
-  model: `local-ai/${model}`,
-  provider: {
-    'local-ai': {
-      npm: '@ai-sdk/openai-compatible',
-      name: 'local-ai',
-      options: { baseURL: llmBaseUrl },
-      models: { [model]: { name: model } },
+// Discover models at deploy time; the function is exported for tests.
+const discoveredModels = discoverModels(llmBaseUrl, model, opencodeExcludeModels.split(',').filter(Boolean));
+const opencodeConfig = discoveredModels.then((models) =>
+  JSON.stringify({
+    $schema: 'https://opencode.ai/config.json',
+    plugins: PLUGINS,
+    // The workflow agent (config/agents/workflow.md); the workflows plugin switches domains itself.
+    default_agent: 'workflow',
+    // opencode 2 creates worktrees itself ("New worktree", "Move session to worktree"). Without this
+    // setting they go to the server's data directory (/data/share/opencode/worktree/<project>), i.e. onto
+    // the small, backed-up config volume. Here: next to the projects, on opencode-projects (docs: config.mdx,
+    // "Worktrees"; `~/` resolves against HOME).
+    worktree: { directory: '~/projects/.worktrees' },
+    model: `local-ai/${model}`,
+    provider: {
+      'local-ai': {
+        npm: '@ai-sdk/openai-compatible',
+        name: 'local-ai',
+        options: { baseURL: llmBaseUrl },
+        models,
+      },
     },
-  },
-});
+  }),
+);
 
 const serverSecret = new k8s.core.v1.Secret(`${APP_NAME}-server`, {
   metadata: { name: `${APP_NAME}-server`, namespace: ns.metadata.name },
@@ -145,7 +154,7 @@ export const app = homelab.createExposedWebApp(
       { name: 'XDG_DATA_HOME', value: `${DATA_DIR}/share` },
       { name: 'XDG_STATE_HOME', value: `${DATA_DIR}/state` },
       { name: 'XDG_CACHE_HOME', value: `${DATA_DIR}/cache` },
-      { name: 'OPENCODE_CONFIG_CONTENT', value: opencodeConfig },
+      { name: 'OPENCODE_CONFIG_CONTENT', value: pulumi.output(opencodeConfig) },
     ],
     envFrom: [{ secretRef: { name: serverSecret.metadata.name } }],
     extraVolumes: [

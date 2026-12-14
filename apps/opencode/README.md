@@ -3,6 +3,11 @@
 Upstream [opencode](https://github.com/anomalyco/opencode) v2 web UI: one persistent instance behind OAuth2-Proxy (group `developers`),
 independent of `apps/opencode-router` and namespace `code`.
 
+- **opencode 2.x** — source: github.com/anomalyco/opencode. Open source, no pull secret.
+- **Local-ai router** — at `http://flinker:8080/v1` (OpenAI-compatible). The `/v1/models` endpoint
+  returns every preset model with its status (`loaded` or `unloaded`) and loads them on request;
+  the stack fetches it at deploy time (see `src/models.ts`).
+
 - Image: `ghcr.io/anomalyco/opencode`, public, pinned by tag and digest in `src/index.ts`. No pull secret.
 - State: one PVC on `longhorn-persistent` (Retain, R2 backups) at `/data`; `XDG_*` and `HOME` point into it.
 - Projects: PVC `opencode-projects` (`longhorn-uncritical`, no backup: Longhorn cannot skip ignored paths, so
@@ -16,7 +21,11 @@ independent of `apps/opencode-router` and namespace `code`.
 - Agent and instructions: `config/agents/workflow.md` (from opencode-router, with its base permissions merged)
   is the default agent; `config/AGENTS.md` is the global instruction for every agent ("Always work in
   worktrees"). Both are mounted into `~/.config/opencode` from a ConfigMap named after their hash.
-- Models: local-ai router (`http://flinker:8080/v1`) via `OPENCODE_CONFIG_CONTENT`; no keys. Only resident models answer.
+- Models: local-ai router (`http://flinker:8080/v1`) via `OPENCODE_CONFIG_CONTENT`; no keys. The stack
+  fetches `${llmBaseUrl}/models` at deploy time (same error handling as
+  `homelab/packages/stacks/observability/src/index.ts`'s `fetchLlamaCppModels`): on failure, warns and
+  falls back to the default model only. Embedding models are excluded by default (`opencode:excludeModels`
+  defaults to `bge-m3`). The default model (`qwen4-35b-a3b`) is always present.
 - Namespace `opencode` and the CI's deployer rights are created by this stack (`createAppNamespace`).
 - Owner step before the first deploy: `pulumi stack init mrsimpson/opencode/dev` (with its config).
 - Sign-in: opencode 2.x protects its server with a password (`opencode:serverPassword`, secret),
