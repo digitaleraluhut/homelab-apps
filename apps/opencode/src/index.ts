@@ -38,7 +38,8 @@ const storageSize = cfg.get('storageSize') ?? '5Gi';
 // starts there, so its web UI opens in that directory (owner, 2026-11-25).
 const projectsSize = cfg.get('projectsSize') ?? '20Gi';
 const PROJECTS_DIR = `${DATA_DIR}/home/projects`; // HOME is ${DATA_DIR}/home
-// local-ai router (OpenAI-compatible); only the resident models answer (see wiki: local-ai-services).
+// local-ai router (OpenAI-compatible); the /v1/models endpoint lists preset models with their
+// status (loaded/unloaded) and loads them on request (see wiki: local-ai-services).
 const llmBaseUrl = cfg.get('llmBaseUrl') ?? 'http://flinker:8080/v1';
 const model = cfg.get('model') ?? 'qwen4-35b-a3b';
 // Comma-separated list of model IDs to exclude from the discovered list (default: embedding model
