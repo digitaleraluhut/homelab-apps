@@ -50,8 +50,6 @@ const appDomain = pulumi.interpolate`${domainPrefix}.${domain}`;
 // sessions survive restarts. Set with: pulumi config set --secret opencode:serverPassword <pw>
 const serverPassword = cfg.requireSecret('serverPassword');
 
-
-
 // Own namespace plus the CI's deployer rights; resources using `ns` wait for both.
 const { namespace: ns } = createAppNamespace(NAMESPACE);
 

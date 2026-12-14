@@ -22,6 +22,8 @@ export async function discoverModels(
   defaultModel: string,
   excludeModels: string[],
 ): Promise<{ [id: string]: { name: string } }> {
+  // Dynamic import so tests (which call discoverModels directly without a Pulumi context)
+  // do not need to mock @pulumi/pulumi at the module level.
   const pulumi = await import('@pulumi/pulumi');
   try {
     const res = await fetch(`${llmBaseUrl}/models`);
