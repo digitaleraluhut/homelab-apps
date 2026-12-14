@@ -4,3 +4,4 @@ config:
     secure: AAABANG5VUYmulIzRNR/F3YJOfRYZdupTEgbWvLUM2J8/8JgAPiwAWrk1brDjgi9TnVdmbMTge9wrZKQBQnAHA==
   # Built by .github/workflows/build-opencode-dev-image.yml from apps/opencode/docker; Renovate raises it.
   opencode:devImage: ghcr.io/digitaleraluhut/opencode-dev:2.4.3@sha256:0671c1c3fc9a95bed59ee2ea1a7933c0319663f2c34689a8fefebfe1e2017206
+  opencode:model: qwen4-35b-a3b
