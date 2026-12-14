@@ -1,6 +1,7 @@
 import { execFileSync } from 'node:child_process';
 import * as path from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { discoverModels } from '../src/models';
 
 // Renders the program with mocks (the renderer CI's data-loss check uses).
 const root = path.resolve(__dirname, '../../..');
@@ -15,6 +16,140 @@ const of = (type: string) => rendered.filter((r) => r.type === `kubernetes:${typ
 const pod = of('apps/v1:Deployment').find((d) => d.inputs.metadata?.name === 'opencode')!.inputs.spec.template.spec;
 const app = pod.containers.find((c: any) => c.name === 'app');
 
+// ---------------------------------------------------------------------------
+// Unit tests for discoverModels (the renderer's fetch returns { data: [] }).
+// ---------------------------------------------------------------------------
+describe('discoverModels', () => {
+  const origFetch = globalThis.fetch;
+
+  beforeEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  afterEach(() => {
+    globalThis.fetch = origFetch;
+  });
+
+  it('returns only the default model when fetch fails', async () => {
+    globalThis.fetch = vi.fn().mockRejectedValue(new Error('network error'));
+    const result = await discoverModels('http://localhost:8080/v1', 'qwen3.6-35b-a3b', ['bge-m3']);
+    expect(result).toEqual({ 'qwen3.6-35b-a3b': { name: 'qwen3.6-35b-a3b' } });
+  });
+
+  it('returns only the default model when fetch returns non-200', async () => {
+    globalThis.fetch = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify({ data: [] }), { status: 503, headers: { 'content-type': 'application/json' } }),
+    );
+    const result = await discoverModels('http://localhost:8080/v1', 'qwen3.6-35b-a3b', ['bge-m3']);
+    expect(result).toEqual({ 'qwen3.6-35b-a3b': { name: 'qwen3.6-35b-a3b' } });
+  });
+
+  it('returns all models when fetch succeeds and there is nothing to exclude', async () => {
+    globalThis.fetch = vi.fn().mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          data: [
+            { id: 'qwen3.6-35b-a3b' },
+            { id: 'qwen4-35b-a3b' },
+            { id: 'bge-m3' },
+          ],
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      ),
+    );
+    const result = await discoverModels('http://localhost:8080/v1', 'qwen3.6-35b-a3b', []);
+    expect(result).toEqual({
+      'qwen3.6-35b-a3b': { name: 'qwen3.6-35b-a3b' },
+      'qwen4-35b-a3b': { name: 'qwen4-35b-a3b' },
+      'bge-m3': { name: 'bge-m3' },
+    });
+  });
+
+  it('excludes the listed models and keeps the default', async () => {
+    globalThis.fetch = vi.fn().mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          data: [
+            { id: 'bienefele-1.1' },
+            { id: 'qwen4-35b-a3b' },
+            { id: 'qwen3.6-35b-a3b' },
+            { id: 'qwen3.8-27b' },
+            { id: 'bge-m3' },
+          ],
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      ),
+    );
+    const result = await discoverModels(
+      'http://localhost:8080/v1',
+      'qwen3.6-35b-a3b',
+      ['bge-m3'],
+    );
+    expect(result).toEqual({
+      'bienefele-1.1': { name: 'bienefele-1.1' },
+      'qwen4-35b-a3b': { name: 'qwen4-35b-a3b' },
+      'qwen3.6-35b-a3b': { name: 'qwen3.6-35b-a3b' },
+      'qwen3.8-27b': { name: 'qwen3.8-27b' },
+    });
+    // bge-m3 excluded, default qwen3.6-35b-a3b present
+    expect(Object.keys(result)).not.toContain('bge-m3');
+    expect(result['qwen3.6-35b-a3b']).toBeDefined();
+  });
+
+  it('keeps the default model even when it is not in the fetched list', async () => {
+    globalThis.fetch = vi.fn().mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          data: [
+            { id: 'bienefele-1.1' },
+            { id: 'bge-m3' },
+          ],
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      ),
+    );
+    const result = await discoverModels(
+      'http://localhost:8080/v1',
+      'qwen3.6-35b-a3b',
+      ['bge-m3'],
+    );
+    expect(result).toEqual({
+      'bienefele-1.1': { name: 'bienefele-1.1' },
+      'qwen3.6-35b-a3b': { name: 'qwen3.6-35b-a3b' },
+    });
+  });
+
+  it('excludes multiple models from the comma-separated list', async () => {
+    globalThis.fetch = vi.fn().mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          data: [
+            { id: 'qwen3.6-35b-a3b' },
+            { id: 'qwen4-35b-a3b' },
+            { id: 'bge-m3' },
+            { id: 'llama-embeddings' },
+          ],
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      ),
+    );
+    const result = await discoverModels(
+      'http://localhost:8080/v1',
+      'qwen3.6-35b-a3b',
+      ['bge-m3', 'llama-embeddings'],
+    );
+    expect(result).toEqual({
+      'qwen3.6-35b-a3b': { name: 'qwen3.6-35b-a3b' },
+      'qwen4-35b-a3b': { name: 'qwen4-35b-a3b' },
+    });
+    expect(Object.keys(result)).not.toContain('bge-m3');
+    expect(Object.keys(result)).not.toContain('llama-embeddings');
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Existing integration tests (via the renderer).
+// ---------------------------------------------------------------------------
 describe('opencode projects volume', () => {
   it('claims opencode-projects on longhorn-uncritical (no backup), apart from the config volume', () => {
     const claims = of('core/v1:PersistentVolumeClaim').map((c) => c.inputs);
@@ -95,3 +230,14 @@ describe('opencode worktrees', () => {
   });
 });
 
+describe('opencode models (renderer fallback)', () => {
+  const env = Object.fromEntries(app.env.map((e: any) => [e.name, e.value]));
+  const config = JSON.parse(env.OPENCODE_CONFIG_CONTENT);
+
+  it('falls back to the default model when fetch returns empty list (renderer mock)', () => {
+    // The renderer's fetch returns { data: [] }, so discoverModels falls back to default only.
+    expect(config.provider['local-ai'].models).toEqual({
+      'qwen3.6-35b-a3b': { name: 'qwen3.6-35b-a3b' },
+    });
+  });
+});
