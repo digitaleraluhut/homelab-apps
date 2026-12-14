@@ -1,7 +1,7 @@
 import { execFileSync } from 'node:child_process';
 import * as path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { discoverModels } from '../src/models';
+import { discoverModels, withModelSettings } from '../src/models';
 
 // Renders the program with mocks (the renderer CI's data-loss check uses).
 const root = path.resolve(__dirname, '../../..');
@@ -239,5 +239,19 @@ describe('opencode models (renderer fallback)', () => {
     expect(config.provider['local-ai'].models).toEqual({
       'qwen4-35b-a3b': { name: 'qwen4-35b-a3b' },
     });
+  });
+});
+
+describe('withModelSettings', () => {
+  const settings = { 'bienenelfe-1.1': { options: { a: 1 }, variants: { fast: { b: 2 } } } };
+
+  it('adds options and variants to the listed model', () => {
+    const out = withModelSettings({ 'bienenelfe-1.1': { name: 'bienenelfe-1.1' } }, settings);
+    expect(out['bienenelfe-1.1']).toEqual({ name: 'bienenelfe-1.1', options: { a: 1 }, variants: { fast: { b: 2 } } });
+  });
+
+  it('leaves other models alone and adds no model the router did not list', () => {
+    const out = withModelSettings({ 'qwen4-35b-a3b': { name: 'qwen4-35b-a3b' } }, settings);
+    expect(out).toEqual({ 'qwen4-35b-a3b': { name: 'qwen4-35b-a3b' } });
   });
 });

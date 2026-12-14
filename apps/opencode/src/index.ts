@@ -8,7 +8,7 @@ import {
   createHomelabContextFromStack,
 } from '@mrsimpson/homelab-core-components';
 import * as k8s from '@pulumi/kubernetes';
-import { discoverModels } from './models';
+import { discoverModels, withModelSettings } from './models';
 
 // ---------------------------------------------------------------------------
 // opencode v2 (upstream release). Independent of namespace `code` (opencode-router).
@@ -67,6 +67,15 @@ const PLUGINS = [
   '@codemcp/workflows-opencode@6.25.0',
   'opencode-antigravity-auth@2.1.2',
 ];
+// Bienenelfe thinks long on open tasks such as poems (owner, 2026-12-14): low effort by default, variant
+// `fast` without thinking (`local-ai/bienenelfe-1.1#fast`). opencode sends `options` and the variant's
+// fields in the request body; checked against opencode 2.4.3 on 2026-12-14.
+const MODEL_SETTINGS = {
+  'bienenelfe-1.1': {
+    options: { chat_template_kwargs: { reasoning_effort: 'low' } },
+    variants: { fast: { chat_template_kwargs: { enable_thinking: false } } },
+  },
+};
 // Discover models at deploy time; the function is exported for tests.
 const discoveredModels = discoverModels(llmBaseUrl, model, opencodeExcludeModels.split(',').filter(Boolean));
 const opencodeConfig = discoveredModels.then((models) =>
@@ -86,7 +95,7 @@ const opencodeConfig = discoveredModels.then((models) =>
         npm: '@ai-sdk/openai-compatible',
         name: 'local-ai',
         options: { baseURL: llmBaseUrl },
-        models,
+        models: withModelSettings(models, MODEL_SETTINGS),
       },
     },
   }),
