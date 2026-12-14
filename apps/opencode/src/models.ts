@@ -53,3 +53,13 @@ export async function discoverModels(
     return { [defaultModel]: { name: defaultModel } };
   }
 }
+
+/** Per-model settings (opencode `options`, `variants`), applied only to models the router lists. */
+export type ModelSettings = Record<string, { options?: object; variants?: Record<string, object> }>;
+
+export function withModelSettings(
+  models: { [id: string]: { name: string } },
+  settings: ModelSettings,
+): { [id: string]: { name: string; options?: object; variants?: Record<string, object> } } {
+  return Object.fromEntries(Object.entries(models).map(([id, m]) => [id, { ...m, ...settings[id] }]));
+}
