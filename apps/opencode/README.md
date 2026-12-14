@@ -31,7 +31,7 @@ independent of `apps/opencode-router` and namespace `code`.
   fetches `${llmBaseUrl}/models` at deploy time (same error handling as
   `homelab/packages/stacks/observability/src/index.ts`'s `fetchLlamaCppModels`): on failure, warns and
   falls back to the default model only. Embedding models are excluded by default (`opencode:excludeModels`
-  defaults to `bge-m3`). The default model (`qwen3.6-35b-a3b`) is always present.
+  defaults to `bge-m3`). The default model (`qwen4-35b-a3b`) is always present.
 
 ## Namespace and deployment
 

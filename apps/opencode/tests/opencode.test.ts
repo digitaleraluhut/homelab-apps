@@ -32,16 +32,16 @@ describe('discoverModels', () => {
 
   it('returns only the default model when fetch fails', async () => {
     globalThis.fetch = vi.fn().mockRejectedValue(new Error('network error'));
-    const result = await discoverModels('http://localhost:8080/v1', 'qwen3.6-35b-a3b', ['bge-m3']);
-    expect(result).toEqual({ 'qwen3.6-35b-a3b': { name: 'qwen3.6-35b-a3b' } });
+    const result = await discoverModels('http://localhost:8080/v1', 'qwen4-35b-a3b', ['bge-m3']);
+    expect(result).toEqual({ 'qwen4-35b-a3b': { name: 'qwen4-35b-a3b' } });
   });
 
   it('returns only the default model when fetch returns non-200', async () => {
     globalThis.fetch = vi.fn().mockResolvedValue(
       new Response(JSON.stringify({ data: [] }), { status: 503, headers: { 'content-type': 'application/json' } }),
     );
-    const result = await discoverModels('http://localhost:8080/v1', 'qwen3.6-35b-a3b', ['bge-m3']);
-    expect(result).toEqual({ 'qwen3.6-35b-a3b': { name: 'qwen3.6-35b-a3b' } });
+    const result = await discoverModels('http://localhost:8080/v1', 'qwen4-35b-a3b', ['bge-m3']);
+    expect(result).toEqual({ 'qwen4-35b-a3b': { name: 'qwen4-35b-a3b' } });
   });
 
   it('returns all models when fetch succeeds and there is nothing to exclude', async () => {
@@ -49,18 +49,18 @@ describe('discoverModels', () => {
       new Response(
         JSON.stringify({
           data: [
-            { id: 'qwen3.6-35b-a3b' },
             { id: 'qwen4-35b-a3b' },
+            { id: 'qwen3.6-35b-a3b' },
             { id: 'bge-m3' },
           ],
         }),
         { status: 200, headers: { 'content-type': 'application/json' } },
       ),
     );
-    const result = await discoverModels('http://localhost:8080/v1', 'qwen3.6-35b-a3b', []);
+    const result = await discoverModels('http://localhost:8080/v1', 'qwen4-35b-a3b', []);
     expect(result).toEqual({
-      'qwen3.6-35b-a3b': { name: 'qwen3.6-35b-a3b' },
       'qwen4-35b-a3b': { name: 'qwen4-35b-a3b' },
+      'qwen3.6-35b-a3b': { name: 'qwen3.6-35b-a3b' },
       'bge-m3': { name: 'bge-m3' },
     });
   });
@@ -82,7 +82,7 @@ describe('discoverModels', () => {
     );
     const result = await discoverModels(
       'http://localhost:8080/v1',
-      'qwen3.6-35b-a3b',
+      'qwen4-35b-a3b',
       ['bge-m3'],
     );
     expect(result).toEqual({
@@ -91,9 +91,9 @@ describe('discoverModels', () => {
       'qwen3.6-35b-a3b': { name: 'qwen3.6-35b-a3b' },
       'qwen3.8-27b': { name: 'qwen3.8-27b' },
     });
-    // bge-m3 excluded, default qwen3.6-35b-a3b present
+    // bge-m3 excluded, default qwen4-35b-a3b present
     expect(Object.keys(result)).not.toContain('bge-m3');
-    expect(result['qwen3.6-35b-a3b']).toBeDefined();
+    expect(result['qwen4-35b-a3b']).toBeDefined();
   });
 
   it('keeps the default model even when it is not in the fetched list', async () => {
@@ -110,12 +110,12 @@ describe('discoverModels', () => {
     );
     const result = await discoverModels(
       'http://localhost:8080/v1',
-      'qwen3.6-35b-a3b',
+      'qwen4-35b-a3b',
       ['bge-m3'],
     );
     expect(result).toEqual({
       'bienefele-1.1': { name: 'bienefele-1.1' },
-      'qwen3.6-35b-a3b': { name: 'qwen3.6-35b-a3b' },
+      'qwen4-35b-a3b': { name: 'qwen4-35b-a3b' },
     });
   });
 
@@ -124,8 +124,8 @@ describe('discoverModels', () => {
       new Response(
         JSON.stringify({
           data: [
-            { id: 'qwen3.6-35b-a3b' },
             { id: 'qwen4-35b-a3b' },
+            { id: 'qwen3.6-35b-a3b' },
             { id: 'bge-m3' },
             { id: 'llama-embeddings' },
           ],
@@ -135,12 +135,12 @@ describe('discoverModels', () => {
     );
     const result = await discoverModels(
       'http://localhost:8080/v1',
-      'qwen3.6-35b-a3b',
+      'qwen4-35b-a3b',
       ['bge-m3', 'llama-embeddings'],
     );
     expect(result).toEqual({
-      'qwen3.6-35b-a3b': { name: 'qwen3.6-35b-a3b' },
       'qwen4-35b-a3b': { name: 'qwen4-35b-a3b' },
+      'qwen3.6-35b-a3b': { name: 'qwen3.6-35b-a3b' },
     });
     expect(Object.keys(result)).not.toContain('bge-m3');
     expect(Object.keys(result)).not.toContain('llama-embeddings');
@@ -237,7 +237,7 @@ describe('opencode models (renderer fallback)', () => {
   it('falls back to the default model when fetch returns empty list (renderer mock)', () => {
     // The renderer's fetch returns { data: [] }, so discoverModels falls back to default only.
     expect(config.provider['local-ai'].models).toEqual({
-      'qwen3.6-35b-a3b': { name: 'qwen3.6-35b-a3b' },
+      'qwen4-35b-a3b': { name: 'qwen4-35b-a3b' },
     });
   });
 });

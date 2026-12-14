@@ -11,7 +11,7 @@
  * Fetch models from an OpenAI-compatible API and build the provider config.
  *
  * @param llmBaseUrl - Base URL of the local-ai router (e.g. `http://flinker:8080/v1`).
- * @param defaultModel - The model id to always include (e.g. `qwen3.6-35b-a3b`).
+ * @param defaultModel - The model id to always include (e.g. `qwen4-35b-a3b`).
  * @param excludeModels - Model IDs to skip (e.g. `['bge-m3']` for embeddings).
  * @returns A record mapping model id → `{ name: id }`, suitable for `provider['local-ai'].models`.
  *

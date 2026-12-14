@@ -40,7 +40,7 @@ const projectsSize = cfg.get('projectsSize') ?? '20Gi';
 const PROJECTS_DIR = `${DATA_DIR}/home/projects`; // HOME is ${DATA_DIR}/home
 // local-ai router (OpenAI-compatible); only the resident models answer (see wiki: local-ai-services).
 const llmBaseUrl = cfg.get('llmBaseUrl') ?? 'http://flinker:8080/v1';
-const model = cfg.get('model') ?? 'qwen3.6-35b-a3b';
+const model = cfg.get('model') ?? 'qwen4-35b-a3b';
 // Comma-separated list of model IDs to exclude from the discovered list (default: embedding model
 // bge-m3; add more if the router serves models opencode should not use).
 const opencodeExcludeModels = cfg.get('excludeModels') ?? 'bge-m3';
