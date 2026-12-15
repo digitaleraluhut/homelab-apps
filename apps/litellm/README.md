@@ -18,7 +18,7 @@ terms forbid intermediating subscription credentials; they are used only in thei
 
 ## Deployment notes
 
-- Admin UI at `https://litellm.<domain>/ui` behind OAuth2-Proxy (group `admins`); sign in there with the
+- Admin UI at `https://litellm.<domain>/ui` behind OAuth2-Proxy (group `developers`); sign in there with the
   master key, then create keys and budgets.
 - API inside the cluster: `http://litellm.litellm.svc.cluster.local/v1`; on flinker: NodePort
   `http://127.0.0.1:30400/v1`. Not public. Every request needs a LiteLLM key.
