@@ -9,3 +9,7 @@ config:
     - userId: "400564965750079627"
       githubId: "17176678"
       githubLogin: mrsimpson
+  # Role grants for app sign-in through oauth2-proxy (README, "App sign-in"); roles: users, developers.
+  zitadel:roleGrants:
+    - userId: "400564965750079627"
+      roles: [users, developers]

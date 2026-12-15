@@ -44,6 +44,10 @@ Purpose: single identity per person in the homelab — local login (password, pa
 | Native gRPC through the tunnel | not supported for public hostnames, hence REST inside the cluster instead of the Pulumi Zitadel provider | <https://developers.cloudflare.com/network/grpc-connections/> (Limitations) |
 | SMTP configuration (admin API) | `POST /smtp/_search`, `POST /smtp`, `PUT /smtp/{id}`, `POST /smtp/{id}/_activate`; host as `host:port`; only the active configuration is used; the sender domain check is off by default | <https://github.com/zitadel/zitadel/blob/v4.20.3/proto/zitadel/admin.proto> (lines 490, 511, 553, 659); <https://github.com/zitadel/zitadel/blob/v4.20.3/internal/command/smtp.go> (lines 68-71); <https://github.com/zitadel/zitadel/blob/v4.20.3/cmd/defaults.yaml> (line 1281) |
 | Linking an IdP to an existing user | Login V2 shows the link section only right after an e-mail verification in the same browser (`checkUserVerification`), so a verified user cannot link afterwards; the user API adds a link directly: `POST /v2/users/{user_id}/links` with `idpLink` (`idpId`, `userId`, `userName`), `POST /v2/users/{user_id}/links/_search`; GitHub's external user id is the numeric account id | <https://github.com/zitadel/zitadel/blob/v4.20.3/apps/login/src/app/(login)/authenticator/set/page.tsx> (lines 105-123); <https://github.com/zitadel/zitadel/blob/v4.20.3/proto/zitadel/user/v2/user_service.proto> (lines 1313, 1344); <https://github.com/zitadel/zitadel/blob/v4.20.3/internal/idp/providers/github/github.go> (lines 124-125) |
+| Management API (REST) for app sign-in | base path `/management/v1` (the service account's org); `POST /projects/_search`, `POST /projects`, `PUT /projects/{id}`, `POST /projects/{project_id}/roles/_search`, `POST /projects/{project_id}/roles`, `POST /projects/{project_id}/apps/_search`, `POST /projects/{project_id}/apps/oidc`, `PUT /projects/{project_id}/apps/{app_id}/oidc_config`, `POST /actions/_search`, `POST /actions`, `PUT /actions/{id}`, `GET /flows/{type}`, `POST /flows/{flow_type}/trigger/{trigger_type}`, `POST /users/grants/_search`, `POST /users/{user_id}/grants`, `PUT /users/{user_id}/grants/{grant_id}` | <https://github.com/zitadel/zitadel/blob/v4.20.3/proto/zitadel/management.proto> (line 150 base path; rpcs at 2986, 3098, 3127, 3246, 3276, 3577, 3632, 3753, 8245, 8294, 8319, 8465, 8512, 4547, 4579, 4610) |
+| Project and OIDC app fields | `projectRoleAssertion`, `projectRoleCheck` (no role, no sign-in), `hasProjectCheck`; OIDC app: `redirectUris`, `responseTypes` `OIDC_RESPONSE_TYPE_CODE`, `grantTypes`, `appType` `OIDC_APP_TYPE_WEB`, `authMethodType` `OIDC_AUTH_METHOD_TYPE_BASIC`, `idTokenRoleAssertion`, `idTokenUserinfoAssertion`; the add response carries `clientId` and `clientSecret` | management.proto (AddProjectRequest 9950, AddOIDCAppRequest 10292, AddOIDCAppResponse 10405, UpdateOIDCAppConfigRequest 10501); <https://github.com/zitadel/zitadel/blob/v4.20.3/proto/zitadel/app.proto> (OIDCConfig, enums 235-268); <https://github.com/zitadel/zitadel/blob/v4.20.3/proto/zitadel/project.proto> (Project, ProjectQuery) |
+| Actions for the groups claim | flow "Complement token" = `2`, triggers "Pre Userinfo creation" = `4`, "Pre access token creation" = `5`; `SetTriggerActions` replaces the trigger's action list; Zitadel calls the function named like the action; `ctx.v1.user.grants.grants[]` has `projectId` and `roles`; `api.v1.claims.setClaim` | <https://github.com/zitadel/zitadel/blob/v4.20.3/internal/domain/flow.go> (FlowType, TriggerType iota); management.proto SetTriggerActionsRequest (14398); <https://github.com/zitadel/zitadel/blob/v4.20.3/internal/actions/actions.go> (`vm.Get(name)`); <https://github.com/zitadel/zitadel/blob/v4.20.3/apps/docs/content/apis/actions/complement-token.mdx>; <https://github.com/zitadel/zitadel/blob/v4.20.3/apps/docs/content/apis/actions/objects.mdx> (user grant list) |
+| Service account rights for app sign-in | `IAM_OWNER` includes `project.create`/`write`, `project.role.write`, `project.app.write`, `org.action.write`, `org.flow.write`, `user.grant.write` | <https://github.com/zitadel/zitadel/blob/v4.20.3/cmd/defaults.yaml> (InternalAuthZ roles, IAM_OWNER) |
 | Configure Job image | `docker.io/library/node:24.22-alpine3.24@sha256:116b800c3754b440ee0aa3ed2f20f5bf3d99a554bfd9adeea09ea8017f6e85f5` (registry API, 2026-11-20) | <https://hub.docker.com/_/node> |
 
 ## GitHub identity provider and mail
@@ -74,6 +78,28 @@ Verified end to end on 2026-11-22: the owner signs in with GitHub.
   and password mails are read at `https://mail.<domain>` (apps/mailpit); they never leave the cluster.
 - One-time owner steps (done 2026-11-20): GitHub OAuth app with callback `https://id.<domain>/idps/callback`;
   service account `homelab-deploy` with a JSON key and the instance role Instance Owner (`IAM_OWNER`).
+
+## App sign-in (oauth2-proxy through Zitadel)
+
+Step A of homelab#204 (owner decisions 2026-12-15: roles only, role grants in code, no self-registration,
+no `admins`). The configure Job also sets up, idempotently:
+
+- Login policy: `allowRegister` off; accounts exist only as the owner creates them.
+- Project `homelab-apps` with roles `users` and `developers`; "assert roles" and "check roles on
+  authentication" on: a person without a role in the project cannot sign in to the apps.
+- One OIDC web app per oauth2-proxy group, `oauth2-proxy-users` and `oauth2-proxy-developers`, with the
+  proxy's callback URLs (`https://oauth.<domain>/oauth2/callback`, `https://oauth.<domain>/developers/oauth2/callback`),
+  code flow, `client_secret_basic`, roles and user info in the id token.
+- Action `homelabGroups` on the flow "Complement token" (pre userinfo, pre access token): puts the user's
+  roles in this project into the claim `groups` (a string array), which oauth2-proxy reads.
+- Role grants from `zitadel:roleGrants` in `Pulumi.dev.yaml`: `[{ userId, roles }]`. A change runs the Job
+  again. A user missing from the list keeps an existing grant; remove one in the console.
+
+The Job logs client ids, never client secrets. The secret from the app's creation is discarded.
+
+**Owner steps after the deploy (prepares step B, oauth2-proxy):** in the console, project `homelab-apps`,
+each app: generate a new client secret and store client id and secret in ESC `mrsimpson/homelab/dev` (names
+are fixed in step B). Grant roles by adding people to `zitadel:roleGrants`.
 
 ## Deployment notes
 
