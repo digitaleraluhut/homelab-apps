@@ -11,7 +11,7 @@ import { gatewayConfig, routerModels } from './config';
 
 // LiteLLM: one OpenAI-compatible endpoint for the local-ai router and OpenRouter, with virtual keys
 // and budgets per client (owner, 2026-12-15). Admin UI at https://litellm.<domain> behind OAuth2-Proxy
-// (group admins); the API only inside the cluster (Service litellm, port 80) and on flinker via
+// (group developers); the API only inside the cluster (Service litellm, port 80) and on flinker via
 // NodePort 30400. Sources: README.md, "## Upstream facts".
 
 const APP_NAME = 'litellm';
@@ -72,7 +72,7 @@ const app = homelab.createExposedWebApp(APP_NAME, {
   domain: pulumi.interpolate`${APP_NAME}.${domain}`,
   port: PORT,
   auth: AuthType.OAUTH2_PROXY,
-  oauth2Proxy: { group: 'admins' },
+  oauth2Proxy: { group: 'developers' },
   enableServiceLinks: false,
   args: ['--config', '/app/config/config.yaml', '--port', String(PORT)],
   securityContext: { runAsUser: RUN_AS, runAsGroup: RUN_AS, fsGroup: RUN_AS },
