@@ -1,0 +1,12 @@
+name: litellm
+description: litellm deployment — OpenAI-compatible gateway for the local-ai router and OpenRouter, with virtual keys and budgets, on homelab k8s
+runtime:
+  name: nodejs
+  options:
+    typescript: true
+main: src/
+
+config:
+  # All values use the "litellm:" namespace prefix (pulumi.Config("litellm") in src/index.ts).
+  litellm:homelabStack:
+    type: string

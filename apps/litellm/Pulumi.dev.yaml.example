@@ -1,0 +1,2 @@
+config:
+  litellm:homelabStack: mrsimpson/homelab/dev
