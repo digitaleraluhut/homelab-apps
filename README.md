@@ -15,6 +15,7 @@ and deploys onto the homelab k3s cluster.
 | [agentic-office](./apps/agentic-office/) | agentic-office hub (meeting hub for humans and agents), own key-based login, TLS-only origin behind the Cloudflare tunnel, on homelab k8s |
 | [gitea](./apps/gitea/) | Gitea self-hosted Git server with PostgreSQL on homelab k8s |
 | [librechat](./apps/librechat/) | LibreChat deployment — self-hosted agent chat on homelab k8s |
+| [litellm](./apps/litellm/) | litellm deployment — OpenAI-compatible gateway for the local-ai router and OpenRouter, with virtual keys and budgets, on homelab k8s |
 | [mailpit](./apps/mailpit/) | mailpit deployment — in-cluster SMTP sink with a web inbox behind OAuth, on homelab k8s |
 | [opencode](./apps/opencode/) | opencode v2 (upstream release), persistent with its own config dir, behind OAuth, on homelab k8s |
 | [opencode-router](./apps/opencode-router/) | opencode-router deployment — per-user isolated OpenCode instances on homelab k8s |
