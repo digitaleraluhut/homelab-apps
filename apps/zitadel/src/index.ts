@@ -721,12 +721,15 @@ const configureScript = readFileSync(path.join(__dirname, '..', 'configure', 'co
 // SMTP of the Mailpit app (apps/mailpit, Service mailpit-smtp); Zitadel needs host:port (command/smtp.go).
 const SMTP_HOST = 'mailpit-smtp.mailpit.svc.cluster.local:1025';
 // Raise to run the Job again without a script change (e.g. after rotating a value in ESC).
-const CONFIGURE_REVISION = 1;
+const CONFIGURE_REVISION = 2;
 // Zitadel users linked to their GitHub account (explicit, reviewable in PRs; Login V2 has no way to link
 // an IdP to an existing, verified user afterwards): [{ userId, githubId, githubLogin }].
 const githubLinks = JSON.stringify(cfg.getObject<unknown[]>('githubLinks') ?? []);
+// Role grants for app sign-in through oauth2-proxy (explicit, reviewable; homelab#204):
+// [{ userId, roles }] with roles from configure.mjs ROLES (users, developers).
+const roleGrants = JSON.stringify(cfg.getObject<unknown[]>('roleGrants') ?? []);
 const configureHash = createHash('sha256')
-  .update(`${CONFIGURE_REVISION}\n${githubLinks}\n${configureScript}`)
+  .update(`${CONFIGURE_REVISION}\n${githubLinks}\n${roleGrants}\n${configureScript}`)
   .digest('hex')
   .slice(0, 8);
 
@@ -789,6 +792,9 @@ const configureJob = new k8s.batch.v1.Job(`${APP_NAME}-configure`, {
             { name: 'GITHUB_LINKS', value: githubLinks },
             { name: 'SMTP_HOST', value: SMTP_HOST },
             { name: 'SMTP_SENDER', value: pulumi.interpolate`zitadel@${domain}` },
+            // oauth2-proxy's callback host (homelab oauth2-proxy module); app sign-in, homelab#204.
+            { name: 'OAUTH_BASE_URL', value: pulumi.interpolate`https://oauth.${domain}` },
+            { name: 'ROLE_GRANTS', value: roleGrants },
           ],
           volumeMounts: [{ name: 'script', mountPath: '/configure', readOnly: true }],
           resources: { requests: { cpu: '10m', memory: '64Mi' }, limits: { memory: '128Mi' } },

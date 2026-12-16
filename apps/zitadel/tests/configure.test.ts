@@ -117,10 +117,111 @@ describe('smtp', () => {
   });
 });
 
+describe('app sign-in (homelab#204), pure functions', () => {
+  it('project: roles asserted and required, no org check (project.proto Project, management.proto AddProjectRequest)', () => {
+    expect(cfg.projectSettings()).toEqual({
+      name: 'homelab-apps', projectRoleAssertion: true, projectRoleCheck: true, hasProjectCheck: false,
+    });
+    expect(cfg.projectDiffers({ name: 'homelab-apps', projectRoleAssertion: true, projectRoleCheck: true })).toBe(false);
+    expect(cfg.projectDiffers({ name: 'homelab-apps', projectRoleAssertion: true })).toBe(true);
+  });
+
+  it('roles: only users and developers, only the missing ones are added (owner: no admins)', () => {
+    expect(cfg.ROLES).toEqual(['users', 'developers']);
+    expect(cfg.missingRoles({ result: [{ key: 'users' }] })).toEqual([
+      { roleKey: 'developers', displayName: 'developers', group: 'oauth2-proxy' },
+    ]);
+    expect(cfg.missingRoles({ result: [{ key: 'users' }, { key: 'developers' }] })).toEqual([]);
+  });
+
+  it('apps: the oauth2-proxy callback URLs (users at the root, developers under /developers)', () => {
+    expect(cfg.oidcApps('https://oauth.example.org')).toEqual([
+      { name: 'oauth2-proxy-users', redirectUri: 'https://oauth.example.org/oauth2/callback' },
+      { name: 'oauth2-proxy-developers', redirectUri: 'https://oauth.example.org/developers/oauth2/callback' },
+    ]);
+  });
+
+  it('apps: code flow, web app, client_secret_basic, roles and user info in the id token (app.proto enums)', () => {
+    const c = cfg.oidcConfig('https://oauth.example.org/oauth2/callback');
+    expect(c).toMatchObject({
+      responseTypes: ['OIDC_RESPONSE_TYPE_CODE'], appType: 'OIDC_APP_TYPE_WEB',
+      authMethodType: 'OIDC_AUTH_METHOD_TYPE_BASIC', idTokenRoleAssertion: true, idTokenUserinfoAssertion: true,
+    });
+    expect(c.grantTypes).toContain('OIDC_GRANT_TYPE_AUTHORIZATION_CODE');
+    expect(c).not.toHaveProperty('clientSecret');
+  });
+
+  it('apps: a config read back with defaults omitted equals the wanted one; a changed URI differs', () => {
+    const want = cfg.oidcConfig('https://oauth.example.org/oauth2/callback');
+    const readBack = {
+      redirectUris: want.redirectUris, grantTypes: [...want.grantTypes].reverse(), clientId: '1@homelab-apps',
+      idTokenRoleAssertion: true, idTokenUserinfoAssertion: true,
+    };
+    expect(cfg.oidcDiffers(readBack, want)).toBe(false);
+    expect(cfg.oidcDiffers({ ...readBack, redirectUris: ['https://elsewhere/cb'] }, want)).toBe(true);
+    expect(cfg.oidcDiffers({ ...readBack, idTokenUserinfoAssertion: false }, want)).toBe(true);
+  });
+
+  it('action: a function named like the action, roles of this project only, claim "groups"', () => {
+    const script = cfg.actionScript('p-1');
+    expect(script.startsWith(`function ${cfg.ACTION}(ctx, api) {`)).toBe(true);
+    expect(cfg.actionBody('p-1')).toMatchObject({ name: cfg.ACTION, allowedToFail: true });
+    // Run it as Zitadel would: grants from two projects, only p-1 counts.
+    const claims: Record<string, unknown> = {};
+    const ctx = { v1: { user: { grants: { count: 2, grants: [
+      { projectId: 'p-1', roles: ['users', 'developers'] }, { projectId: 'other', roles: ['admin'] },
+    ] } } } };
+    const api = { v1: { claims: { setClaim: (k: string, v: unknown) => { claims[k] = v; } } } };
+    new Function('ctx', 'api', `${script}\n${cfg.ACTION}(ctx, api);`)(ctx, api);
+    expect(claims).toEqual({ groups: ['users', 'developers'] });
+    const none: Record<string, unknown> = {};
+    new Function('ctx', 'api', `${script}\n${cfg.ACTION}(ctx, api);`)(
+      { v1: { user: { grants: { count: 0, grants: [] } } } },
+      { v1: { claims: { setClaim: (k: string, v: unknown) => { none[k] = v; } } } },
+    );
+    expect(none).toEqual({ groups: [] });
+  });
+
+  it('flow: complement token (2), triggers pre userinfo (4) and pre access token (5); other actions kept', () => {
+    expect(cfg.FLOW_COMPLEMENT_TOKEN).toBe('2');
+    expect(cfg.TRIGGERS).toEqual(['4', '5']);
+    const flow = { triggerActions: [{ triggerType: { id: '4' }, actions: [{ id: 'a-other' }] }] };
+    expect(cfg.triggerUpdate(flow, '4', 'a-1')).toEqual({ actionIds: ['a-other', 'a-1'] });
+    expect(cfg.triggerUpdate(flow, '5', 'a-1')).toEqual({ actionIds: ['a-1'] });
+    expect(cfg.triggerUpdate({ triggerActions: [{ triggerType: { id: '4' }, actions: [{ id: 'a-1' }] }] }, '4', 'a-1')).toBeNull();
+    expect(cfg.triggerUpdate(undefined, '4', 'a-1')).toEqual({ actionIds: ['a-1'] });
+  });
+
+  it('role grants: user ids and known roles only', () => {
+    expect(cfg.parseRoleGrants('[{"userId":"7","roles":["users","developers","users"]}]')).toEqual([
+      { userId: '7', roles: ['developers', 'users'] },
+    ]);
+    expect(cfg.parseRoleGrants(undefined)).toEqual([]);
+    expect(() => cfg.parseRoleGrants('[{"userId":"7","roles":["admins"]}]')).toThrow(/unknown roles admins/);
+    expect(() => cfg.parseRoleGrants('[{"userId":"me@example.org","roles":["users"]}]')).toThrow(/userId/);
+  });
+
+  it('role grants: add, update only on a different role set, never touch project grants', () => {
+    const want = { userId: '7', roles: ['developers', 'users'] };
+    expect(cfg.grantPlan({ result: [] }, 'p-1', want)).toEqual({ add: { projectId: 'p-1', roleKeys: ['developers', 'users'] } });
+    expect(cfg.grantPlan({ result: [{ id: 'g', projectId: 'p-1', roleKeys: ['users', 'developers'] }] }, 'p-1', want)).toEqual({ id: 'g' });
+    expect(cfg.grantPlan({ result: [{ id: 'g', projectId: 'p-1', roleKeys: ['users'] }] }, 'p-1', want)).toEqual({
+      id: 'g', update: { roleKeys: ['developers', 'users'] },
+    });
+    expect(cfg.grantPlan({ result: [{ id: 'pg', projectId: 'p-1', projectGrantId: 'x', roleKeys: [] }] }, 'p-1', want).add).toBeDefined();
+  });
+
+  it('login policy: self-registration is switched off even when external IdPs are already allowed', () => {
+    expect(cfg.loginPolicyUpdate({ allowExternalIdp: true, allowRegister: true })).toMatchObject({ allowRegister: false });
+    expect(cfg.loginPolicyUpdate({ allowExternalIdp: true, allowRegister: false })).toBeNull();
+  });
+});
+
 describe('a run against an admin API double', () => {
   type Seen = { method: string; path: string; host?: string; pub?: string; auth?: string; body: string };
   const seen: Seen[] = [];
-  const state = { providers: [] as any[], allowExternalIdp: false, links: [] as string[], refuse: false, smtp: [] as any[], userLinks: [] as any[] };
+  const state = { providers: [] as any[], allowExternalIdp: false, allowRegister: true, links: [] as string[], refuse: false, smtp: [] as any[], userLinks: [] as any[],
+    projects: [] as any[], roles: [] as any[], apps: [] as any[], actions: [] as any[], triggers: {} as Record<string, string[]>, grants: [] as any[] };
   let server: http.Server;
   let api = '';
 
@@ -144,8 +245,11 @@ describe('a run against an admin API double', () => {
           return json({ id: 'idp-1' });
         }
         if (route === 'PUT /admin/v1/idps/github/idp-1') return json({});
-        if (route === 'GET /admin/v1/policies/login') return json({ policy: { allowExternalIdp: state.allowExternalIdp } });
-        if (route === 'PUT /admin/v1/policies/login') { state.allowExternalIdp = JSON.parse(body).allowExternalIdp; return json({}); }
+        if (route === 'GET /admin/v1/policies/login') return json({ policy: { allowExternalIdp: state.allowExternalIdp, allowRegister: state.allowRegister } });
+        if (route === 'PUT /admin/v1/policies/login') {
+          ({ allowExternalIdp: state.allowExternalIdp, allowRegister: state.allowRegister } = JSON.parse(body));
+          return json({});
+        }
         if (route === 'POST /admin/v1/policies/login/idps/_search') return json({ result: state.links.map((idpId) => ({ idpId })) });
         if (route === 'POST /admin/v1/policies/login/idps') {
           if (state.links.includes(JSON.parse(body).idpId)) { res.statusCode = 409; return res.end('{"message":"already exists"}'); }
@@ -157,6 +261,28 @@ describe('a run against an admin API double', () => {
         if (route === 'POST /admin/v1/smtp/_search') return json({ result: state.smtp });
         if (route === 'POST /admin/v1/smtp') { state.smtp.push({ ...JSON.parse(body), id: 'smtp-1', state: 'SMTP_CONFIG_INACTIVE' }); return json({ id: 'smtp-1' }); }
         if (route === 'POST /admin/v1/smtp/smtp-1/_activate') { state.smtp[0].state = 'SMTP_CONFIG_ACTIVE'; return json({}); }
+        // Management API (management.proto, base path /management/v1); defaults are omitted on read.
+        const b = body ? JSON.parse(body) : {};
+        if (route === 'POST /management/v1/projects/_search') return json({ result: state.projects });
+        if (route === 'POST /management/v1/projects') { state.projects.push({ id: 'p-1', ...b }); return json({ id: 'p-1' }); }
+        if (route === 'POST /management/v1/projects/p-1/roles/_search') return json({ result: state.roles });
+        if (route === 'POST /management/v1/projects/p-1/roles') { state.roles.push({ key: b.roleKey }); return json({}); }
+        if (route === 'POST /management/v1/projects/p-1/apps/_search')
+          return json({ result: state.apps.filter((a) => a.name === b.queries[0].nameQuery.name) });
+        if (route === 'POST /management/v1/projects/p-1/apps/oidc') {
+          const id = `app-${state.apps.length + 1}`;
+          const { name, ...config } = b;
+          state.apps.push({ id, name, oidcConfig: { ...config, clientId: `${id}@homelab-apps`, devMode: undefined, accessTokenRoleAssertion: undefined } });
+          return json({ appId: id, clientId: `${id}@homelab-apps`, clientSecret: 'oidc-secret-value' });
+        }
+        if (route === 'POST /management/v1/actions/_search') return json({ result: state.actions });
+        if (route === 'POST /management/v1/actions') { state.actions.push({ id: 'a-1', ...b }); return json({ id: 'a-1' }); }
+        if (route === 'GET /management/v1/flows/2')
+          return json({ flow: { triggerActions: Object.entries(state.triggers).map(([id, ids]) => ({ triggerType: { id }, actions: ids.map((i) => ({ id: i })) })) } });
+        const trig = route.match(/^POST \/management\/v1\/flows\/2\/trigger\/(\d)$/);
+        if (trig) { state.triggers[trig[1]] = b.actionIds; return json({}); }
+        if (route === 'POST /management/v1/users/grants/_search') return json({ result: state.grants });
+        if (route === 'POST /management/v1/users/7/grants') { state.grants.push({ id: 'g-1', userId: '7', ...b }); return json({ userGrantId: 'g-1' }); }
         res.statusCode = 404;
         res.end('{}');
       });
@@ -171,6 +297,7 @@ describe('a run against an admin API double', () => {
     GITHUB_CLIENT_ID: 'cid', GITHUB_CLIENT_SECRET: 'csecret',
     SMTP_HOST: 'mailpit-smtp.mailpit.svc.cluster.local:1025', SMTP_SENDER: 'zitadel@example.org',
     GITHUB_LINKS: '[{"userId":"7","githubId":"42","githubLogin":"octo"}]',
+    OAUTH_BASE_URL: 'https://oauth.example.org', ROLE_GRANTS: '[{"userId":"7","roles":["users","developers"]}]',
   });
 
   it('creates the provider, allows external IdPs and offers GitHub; the public host on every request', async () => {
@@ -179,9 +306,18 @@ describe('a run against an admin API double', () => {
     expect(log).toEqual([
       'token: ok',
       'identity provider GitHub: created (idp-1)',
-      'login policy: external identity providers allowed',
+      'login policy: external identity providers allowed, self-registration off',
       'login policy: GitHub offered',
       'github link: user 7 linked to octo',
+      'project homelab-apps: created (p-1)',
+      'project role users: added',
+      'project role developers: added',
+      'oidc app oauth2-proxy-users: created, client id app-1@homelab-apps',
+      'oidc app oauth2-proxy-developers: created, client id app-2@homelab-apps',
+      'action homelabGroups: created (a-1)',
+      'flow complement token, trigger 4: homelabGroups set',
+      'flow complement token, trigger 5: homelabGroups set',
+      'role grant: user 7 gets developers, users',
       'smtp: added (smtp-1)',
       'smtp: activated',
     ]);
@@ -192,6 +328,11 @@ describe('a run against an admin API double', () => {
     expect(JSON.parse(seen[1].body)).toEqual(cfg.providerQuery);
     expect(JSON.parse(seen[2].body).clientSecret).toBe('csecret');
     expect(log.join(' ')).not.toContain('csecret');
+    expect(log.join(' ')).not.toContain('oidc-secret-value');
+    expect(state.allowRegister).toBe(false);
+    expect(state.apps.map((a) => a.oidcConfig.redirectUris)).toEqual([
+      ['https://oauth.example.org/oauth2/callback'], ['https://oauth.example.org/developers/oauth2/callback'],
+    ]);
   });
 
   it('is idempotent: a second run updates the provider and changes nothing else', async () => {
@@ -201,9 +342,16 @@ describe('a run against an admin API double', () => {
     expect(log).toEqual([
       'token: ok',
       'identity provider GitHub: updated (idp-1)',
-      'login policy: external identity providers already allowed',
+      'login policy: unchanged (external identity providers allowed, self-registration off)',
       'login policy: GitHub already offered',
       'github link: user 7 already linked to octo',
+      'project homelab-apps: unchanged (p-1)',
+      'oidc app oauth2-proxy-users: unchanged, client id app-1@homelab-apps',
+      'oidc app oauth2-proxy-developers: unchanged, client id app-2@homelab-apps',
+      'action homelabGroups: unchanged (a-1)',
+      'flow complement token, trigger 4: homelabGroups already set',
+      'flow complement token, trigger 5: homelabGroups already set',
+      'role grant: user 7 unchanged (developers, users)',
       'smtp: unchanged (smtp-1)',
     ]);
     expect(seen.map((s) => `${s.method} ${s.path}`)).not.toContain('POST /admin/v1/policies/login/idps');
@@ -268,6 +416,8 @@ describe('rendered resources', () => {
       { userId: '400564965750079627', githubId: '17176678', githubLogin: 'mrsimpson' },
     ]);
     expect(env.SMTP_SENDER.value).toBe('zitadel@example.org');
+    expect(env.OAUTH_BASE_URL.value).toBe('https://oauth.example.org');
+    expect(JSON.parse(env.ROLE_GRANTS.value)).toEqual([{ userId: '400564965750079627', roles: ['users', 'developers'] }]);
     for (const n of ['ZITADEL_DEPLOY_KEY', 'GITHUB_CLIENT_ID', 'GITHUB_CLIENT_SECRET'])
       expect(env[n].valueFrom.secretKeyRef.name).toBe('zitadel-github-idp');
   });

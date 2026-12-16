@@ -1,5 +1,6 @@
-// Configures GitHub as a linkable identity provider in Zitadel, through the REST admin API inside the
-// cluster. Runs in the Job zitadel-configure (src/index.ts); idempotent: a second run changes nothing.
+// Configures Zitadel through its REST APIs inside the cluster: GitHub as a linkable identity provider,
+// the login policy, mail, and app sign-in for oauth2-proxy (project, roles, OIDC apps, the groups claim,
+// role grants). Runs in the Job zitadel-configure (src/index.ts); idempotent: a second run changes nothing.
 // Node built-ins only. Sources (zitadel v4.20.3) are listed in README.md, "## Upstream facts".
 import { createSign } from 'node:crypto';
 import { realpathSync } from 'node:fs';
@@ -64,13 +65,15 @@ const FLAGS = [
 ];
 
 /**
- * UpdateLoginPolicyRequest from GetLoginPolicyResponse.policy with external IdPs allowed, or null when
- * they already are. All other settings are kept as read.
+ * UpdateLoginPolicyRequest from GetLoginPolicyResponse.policy with external IdPs allowed and
+ * self-registration off (owner, homelab#204), or null when both already hold. All other settings are
+ * kept as read.
  */
 export function loginPolicyUpdate(policy) {
-  if (policy.allowExternalIdp === true) return null;
+  if (policy.allowExternalIdp === true && policy.allowRegister !== true) return null;
   const req = { allowExternalIdp: true };
   for (const f of FLAGS) req[f] = policy[f] === true;
+  req.allowRegister = false;
   for (const d of DURATIONS) if (policy[d] !== undefined) req[d] = policy[d];
   if (policy.passwordlessType !== undefined) req.passwordlessType = policy.passwordlessType;
   if (policy.defaultRedirectUri !== undefined) req.defaultRedirectUri = policy.defaultRedirectUri;
@@ -114,6 +117,182 @@ export function parseLinks(json) {
 export function idpLinkRequest(existing, idpId, link) {
   if ((existing.result ?? []).some((r) => r.idpId === idpId && r.userId === link.githubId)) return null;
   return { idpLink: { idpId, userId: link.githubId, userName: link.githubLogin } };
+}
+
+// App sign-in (homelab#204): oauth2-proxy signs people in through Zitadel. One project, one role per
+// oauth2-proxy group, one OIDC web app per group, an Action that puts the roles into a "groups" claim,
+// and role grants from the Pulumi config. Management API (/management/v1, the service account's org).
+
+export const PROJECT = 'homelab-apps';
+export const ROLES = ['users', 'developers'];
+
+/** AddProjectRequest / UpdateProjectRequest: roles asserted in tokens; no role, no sign-in. */
+export function projectSettings() {
+  return { name: PROJECT, projectRoleAssertion: true, projectRoleCheck: true, hasProjectCheck: false };
+}
+
+/** ListProjectsRequest for the project by exact name. */
+export const projectQuery = {
+  queries: [{ nameQuery: { name: PROJECT, method: 'TEXT_QUERY_METHOD_EQUALS' } }],
+};
+
+/** The project from a ListProjectsResponse, or undefined. */
+export const findProject = (list) => (list.result ?? []).find((p) => p.name === PROJECT);
+
+/** Whether a Project differs from the wanted settings. */
+export function projectDiffers(project, want = projectSettings()) {
+  return ['projectRoleAssertion', 'projectRoleCheck', 'hasProjectCheck'].some((f) => (project[f] === true) !== want[f]);
+}
+
+/** AddProjectRoleRequest bodies for the roles a ListProjectRolesResponse lacks. */
+export function missingRoles(list) {
+  const have = new Set((list.result ?? []).map((r) => r.key));
+  return ROLES.filter((r) => !have.has(r)).map((r) => ({ roleKey: r, displayName: r, group: 'oauth2-proxy' }));
+}
+
+/**
+ * The OIDC apps, one per oauth2-proxy group, with the proxy's callback URLs (homelab
+ * packages/core/infrastructure/src/oauth2-proxy/helpers.ts: users at the root, other groups under /<group>).
+ */
+export function oidcApps(oauthBase) {
+  return ROLES.map((group) => ({
+    name: `oauth2-proxy-${group}`,
+    redirectUri: group === 'users' ? `${oauthBase}/oauth2/callback` : `${oauthBase}/${group}/oauth2/callback`,
+  }));
+}
+
+/** The OIDC settings of an app (AddOIDCAppRequest without name, UpdateOIDCAppConfigRequest without ids). */
+export function oidcConfig(redirectUri) {
+  return {
+    redirectUris: [redirectUri],
+    responseTypes: ['OIDC_RESPONSE_TYPE_CODE'],
+    grantTypes: ['OIDC_GRANT_TYPE_AUTHORIZATION_CODE', 'OIDC_GRANT_TYPE_REFRESH_TOKEN'],
+    appType: 'OIDC_APP_TYPE_WEB',
+    authMethodType: 'OIDC_AUTH_METHOD_TYPE_BASIC',
+    postLogoutRedirectUris: [],
+    version: 'OIDC_VERSION_1_0',
+    devMode: false,
+    accessTokenType: 'OIDC_TOKEN_TYPE_BEARER',
+    accessTokenRoleAssertion: false,
+    idTokenRoleAssertion: true,
+    idTokenUserinfoAssertion: true,
+  };
+}
+
+/** ListAppsRequest for one app by exact name. */
+export const appQuery = (name) => ({ queries: [{ nameQuery: { name, method: 'TEXT_QUERY_METHOD_EQUALS' } }] });
+
+/** The app from a ListAppsResponse, or undefined. */
+export const findApp = (list, name) => (list.result ?? []).find((a) => a.name === name && a.oidcConfig);
+
+/**
+ * Whether an app's OIDCConfig differs from the wanted one. The JSON gateway omits default values
+ * (false, empty lists, enum value 0), so a missing field counts as its default.
+ */
+export function oidcDiffers(have, want) {
+  const defaults = {
+    responseTypes: ['OIDC_RESPONSE_TYPE_CODE'],
+    grantTypes: ['OIDC_GRANT_TYPE_AUTHORIZATION_CODE'],
+    appType: 'OIDC_APP_TYPE_WEB',
+    authMethodType: 'OIDC_AUTH_METHOD_TYPE_BASIC',
+    version: 'OIDC_VERSION_1_0',
+    accessTokenType: 'OIDC_TOKEN_TYPE_BEARER',
+  };
+  return Object.keys(want).some((f) => {
+    const w = want[f];
+    const h = have[f] ?? defaults[f] ?? (Array.isArray(w) ? [] : typeof w === 'boolean' ? false : '');
+    return Array.isArray(w) ? JSON.stringify([...h].sort()) !== JSON.stringify([...w].sort()) : h !== w;
+  });
+}
+
+export const ACTION = 'homelabGroups';
+// Flow "Complement token" and its triggers "Pre Userinfo creation", "Pre access token creation"
+// (internal/domain/flow.go: ids are the enum values).
+export const FLOW_COMPLEMENT_TOKEN = '2';
+export const TRIGGERS = ['4', '5'];
+
+/**
+ * The Action: the user's roles in this project as a flat string array claim "groups", which
+ * oauth2-proxy reads (--oidc-groups-claim, default "groups"). Zitadel calls the function named like
+ * the Action (internal/actions/actions.go: vm.Get(name)).
+ */
+export function actionScript(projectId) {
+  return `function ${ACTION}(ctx, api) {
+  var groups = [];
+  var grants = ctx.v1.user.grants;
+  if (grants != undefined && grants.count > 0) {
+    grants.grants.forEach(function (g) {
+      if (g.projectId == ${JSON.stringify(projectId)}) {
+        g.roles.forEach(function (r) { groups.push(r); });
+      }
+    });
+  }
+  api.v1.claims.setClaim('groups', groups);
+}
+`;
+}
+
+/**
+ * CreateActionRequest / UpdateActionRequest body (without id). Allowed to fail: the flow runs for every
+ * token of the org, the console's too; a failing script then only leaves out "groups", and oauth2-proxy
+ * lets nobody in without it.
+ */
+export const actionBody = (projectId) => ({ name: ACTION, script: actionScript(projectId), timeout: '10s', allowedToFail: true });
+
+/** ListActionsRequest for the Action by exact name. */
+export const actionQuery = {
+  queries: [{ actionNameQuery: { name: ACTION, method: 'TEXT_QUERY_METHOD_EQUALS' } }],
+};
+
+/** The Action from a ListActionsResponse, or undefined. */
+export const findAction = (list) => (list.result ?? []).find((a) => a.name === ACTION);
+
+/** Whether an Action differs from the wanted body. */
+export const actionDiffers = (have, want) =>
+  have.script !== want.script || (have.allowedToFail === true) !== want.allowedToFail || have.timeout !== want.timeout;
+
+/**
+ * SetTriggerActionsRequest body for one trigger: the action ids already set there plus ours, or null
+ * when ours is set. SetTriggerActions replaces the list, so the others are kept.
+ */
+export function triggerUpdate(flow, triggerType, actionId) {
+  const entry = (flow?.triggerActions ?? []).find((t) => t.triggerType?.id === triggerType);
+  const ids = (entry?.actions ?? []).map((a) => a.id);
+  if (ids.includes(actionId)) return null;
+  return { actionIds: [...ids, actionId] };
+}
+
+/**
+ * Role grants from the JSON list in the Pulumi config: [{ userId, roles }] (userId: the Zitadel user,
+ * as the console shows it; roles: a subset of ROLES). Explicit and reviewable (owner, homelab#204).
+ */
+export function parseRoleGrants(json) {
+  const grants = JSON.parse(json || '[]');
+  if (!Array.isArray(grants)) throw new Error('role grants: not a list');
+  for (const g of grants) {
+    if (!/^\d+$/.test(String(g.userId ?? '')) || !Array.isArray(g.roles) || g.roles.length === 0)
+      throw new Error(`role grants: entry ${JSON.stringify(g)} needs userId (number) and roles`);
+    const unknown = g.roles.filter((r) => !ROLES.includes(r));
+    if (unknown.length) throw new Error(`role grants: unknown roles ${unknown.join(', ')} (known: ${ROLES.join(', ')})`);
+  }
+  return grants.map((g) => ({ userId: String(g.userId), roles: [...new Set(g.roles)].sort() }));
+}
+
+/** ListUserGrantRequest: the grants of one user in the project. */
+export const userGrantQuery = (userId, projectId) => ({
+  queries: [{ userIdQuery: { userId } }, { projectIdQuery: { projectId } }],
+});
+
+/**
+ * What to do with one user's grant, from ListUserGrantResponse: add it, update its roles when they
+ * differ, or nothing. Roles not in the list are removed by the update; a user missing from the list keeps
+ * the grant (removing one is a console step).
+ */
+export function grantPlan(list, projectId, grant) {
+  const have = (list.result ?? []).find((g) => g.projectId === projectId && !g.projectGrantId);
+  if (!have) return { add: { projectId, roleKeys: grant.roles } };
+  const same = JSON.stringify([...(have.roleKeys ?? [])].sort()) === JSON.stringify(grant.roles);
+  return same ? { id: have.id } : { id: have.id, update: { roleKeys: grant.roles } };
 }
 
 /** Whether a ListLoginPolicyIDPsResponse already links the provider. */
@@ -175,8 +354,8 @@ export async function main(env = process.env, log = console.log) {
   const update = loginPolicyUpdate(policy ?? {});
   if (update) {
     await call(api, host, 'PUT', '/admin/v1/policies/login', { token, json: update });
-    log('login policy: external identity providers allowed');
-  } else log('login policy: external identity providers already allowed');
+    log('login policy: external identity providers allowed, self-registration off');
+  } else log('login policy: unchanged (external identity providers allowed, self-registration off)');
 
   if (linked(await call(api, host, 'POST', '/admin/v1/policies/login/idps/_search', { token, json: {} }), id))
     log('login policy: GitHub already offered');
@@ -194,6 +373,8 @@ export async function main(env = process.env, log = console.log) {
     } else log(`github link: user ${link.userId} already linked to ${link.githubLogin}`);
   }
 
+  if (env.OAUTH_BASE_URL) await appSignIn(api, host, token, env, log);
+
   if (env.SMTP_HOST) {
     const want = smtpConfig(env.SMTP_HOST, env.SMTP_SENDER);
     const plan = smtpPlan(await call(api, host, 'POST', '/admin/v1/smtp/_search', { token, json: {} }), want);
@@ -209,6 +390,72 @@ export async function main(env = process.env, log = console.log) {
       await call(api, host, 'POST', `/admin/v1/smtp/${smtpId}/_activate`, { token, json: {} });
       log('smtp: activated');
     }
+  }
+}
+
+/** Project, roles, OIDC apps, the groups Action and role grants (homelab#204). Logs no secret. */
+async function appSignIn(api, host, token, env, log) {
+  const m = (method, path, json) => call(api, host, method, `/management/v1${path}`, { token, json });
+
+  const want = projectSettings();
+  let project = findProject(await m('POST', '/projects/_search', projectQuery));
+  if (!project) {
+    project = { id: (await m('POST', '/projects', want)).id };
+    log(`project ${PROJECT}: created (${project.id})`);
+  } else if (projectDiffers(project, want)) {
+    await m('PUT', `/projects/${project.id}`, want);
+    log(`project ${PROJECT}: updated (${project.id})`);
+  } else log(`project ${PROJECT}: unchanged (${project.id})`);
+  const projectId = project.id;
+
+  for (const role of missingRoles(await m('POST', `/projects/${projectId}/roles/_search`, {}))) {
+    await m('POST', `/projects/${projectId}/roles`, role);
+    log(`project role ${role.roleKey}: added`);
+  }
+
+  for (const { name, redirectUri } of oidcApps(env.OAUTH_BASE_URL)) {
+    const config = oidcConfig(redirectUri);
+    const app = findApp(await m('POST', `/projects/${projectId}/apps/_search`, appQuery(name)), name);
+    if (!app) {
+      // The response carries the client secret; it is neither logged nor kept (the owner generates a
+      // new one in the console and stores it in ESC).
+      const res = await m('POST', `/projects/${projectId}/apps/oidc`, { name, ...config });
+      log(`oidc app ${name}: created, client id ${res.clientId}`);
+    } else if (oidcDiffers(app.oidcConfig, config)) {
+      await m('PUT', `/projects/${projectId}/apps/${app.id}/oidc_config`, config);
+      log(`oidc app ${name}: updated, client id ${app.oidcConfig.clientId}`);
+    } else log(`oidc app ${name}: unchanged, client id ${app.oidcConfig.clientId}`);
+  }
+
+  const body = actionBody(projectId);
+  const action = findAction(await m('POST', '/actions/_search', actionQuery));
+  let actionId = action?.id;
+  if (!action) {
+    actionId = (await m('POST', '/actions', body)).id;
+    log(`action ${ACTION}: created (${actionId})`);
+  } else if (actionDiffers(action, body)) {
+    await m('PUT', `/actions/${actionId}`, body);
+    log(`action ${ACTION}: updated (${actionId})`);
+  } else log(`action ${ACTION}: unchanged (${actionId})`);
+
+  const { flow } = await m('GET', `/flows/${FLOW_COMPLEMENT_TOKEN}`);
+  for (const trigger of TRIGGERS) {
+    const update = triggerUpdate(flow, trigger, actionId);
+    if (update) {
+      await m('POST', `/flows/${FLOW_COMPLEMENT_TOKEN}/trigger/${trigger}`, update);
+      log(`flow complement token, trigger ${trigger}: ${ACTION} set`);
+    } else log(`flow complement token, trigger ${trigger}: ${ACTION} already set`);
+  }
+
+  for (const grant of parseRoleGrants(env.ROLE_GRANTS)) {
+    const plan = grantPlan(await m('POST', '/users/grants/_search', userGrantQuery(grant.userId, projectId)), projectId, grant);
+    if (plan.add) {
+      await m('POST', `/users/${grant.userId}/grants`, plan.add);
+      log(`role grant: user ${grant.userId} gets ${grant.roles.join(', ')}`);
+    } else if (plan.update) {
+      await m('PUT', `/users/${grant.userId}/grants/${plan.id}`, plan.update);
+      log(`role grant: user ${grant.userId} now has ${grant.roles.join(', ')}`);
+    } else log(`role grant: user ${grant.userId} unchanged (${grant.roles.join(', ')})`);
   }
 }
 
