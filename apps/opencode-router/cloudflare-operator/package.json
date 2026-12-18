@@ -15,8 +15,8 @@
     "@kubernetes/client-node": "^1.0.0"
   },
   "devDependencies": {
-    "@tsconfig/node22": "22.0.7",
-    "@types/node": "22.20.7",
+    "@tsconfig/node22": "22.0.8",
+    "@types/node": "22.20.8",
     "typescript": "5.9.3",
     "vitest": "4.1.12"
   }
