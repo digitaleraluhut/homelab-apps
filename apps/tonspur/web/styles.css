@@ -484,3 +484,322 @@ body {
 #seek-slider {
   accent-color: var(--accent);
 }
+
+[hidden] {
+  display: none !important;
+}
+
+@media (max-width: 600px) {
+  .topbar {
+    flex-wrap: nowrap;
+    gap: 0.5rem;
+    padding: 0.5rem 0.75rem;
+  }
+
+  .brand {
+    flex-shrink: 0;
+  }
+
+  .brand-name {
+    font-size: 1.05rem;
+  }
+
+  .brand-tag,
+  .attribution {
+    display: none;
+  }
+
+  .user-controls {
+    gap: 0.45rem;
+    min-width: 0;
+  }
+
+  .user-name {
+    font-size: 0.8rem;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    max-width: 9rem;
+  }
+
+  #logout-btn {
+    padding: 0.3rem 0.65rem;
+    font-size: 0.8rem;
+    flex-shrink: 0;
+  }
+
+  .notices {
+    padding: 0 0.75rem;
+  }
+
+  .notice {
+    margin-top: 0.5rem;
+    padding: 0.55rem 0.75rem;
+    font-size: 0.85rem;
+    gap: 0.5rem;
+  }
+
+  .container {
+    padding: 0.75rem 0.75rem calc(6.25rem + env(safe-area-inset-bottom, 0px));
+  }
+
+  .auth-panel {
+    margin: 1.5rem auto;
+    padding: 1.25rem;
+  }
+
+  .toolbar {
+    gap: 0.5rem;
+    margin-bottom: 0.75rem;
+  }
+
+  .tabs {
+    gap: 0.4rem;
+    flex-wrap: nowrap;
+  }
+
+  .subtabs {
+    gap: 0.4rem;
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+    scrollbar-width: none;
+    margin-bottom: 0.75rem;
+  }
+
+  .subtabs::-webkit-scrollbar {
+    display: none;
+  }
+
+  .tab,
+  .subtab {
+    padding: 0.35rem 0.75rem;
+    font-size: 0.85rem;
+    flex-shrink: 0;
+  }
+
+  .search-form {
+    flex: 1 1 100%;
+    min-width: 0;
+    max-width: none;
+    gap: 0.4rem;
+    flex-wrap: nowrap;
+  }
+
+  .search-form input {
+    min-width: 0;
+    padding: 0.45rem 0.75rem;
+    font-size: 1rem;
+  }
+
+  #search-btn {
+    padding: 0.45rem 0.85rem;
+    font-size: 0.88rem;
+    flex-shrink: 0;
+  }
+
+  .detail-bar {
+    gap: 0.6rem;
+    margin-bottom: 0.65rem;
+  }
+
+  #detail-back-btn {
+    padding: 0.35rem 0.7rem;
+    font-size: 0.82rem;
+    flex-shrink: 0;
+  }
+
+  .detail-bar h2 {
+    font-size: 1.05rem;
+    line-height: 1.25;
+    min-width: 0;
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+  }
+
+  .result-group {
+    margin-bottom: 1.25rem;
+  }
+
+  .result-group h2 {
+    font-size: 0.95rem;
+    margin-bottom: 0.5rem;
+  }
+
+  .card-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 0.6rem;
+  }
+
+  .card {
+    padding: 0.55rem;
+    gap: 0.4rem;
+  }
+
+  .card-title {
+    font-size: 0.85rem;
+    line-height: 1.25;
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+  }
+
+  .card-sub {
+    font-size: 0.76rem;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .list {
+    gap: 0.35rem;
+  }
+
+  .list-row {
+    gap: 0.6rem;
+    padding: 0.45rem 0.6rem;
+  }
+
+  .row-art {
+    width: 40px;
+    height: 40px;
+  }
+
+  .row-title {
+    font-size: 0.88rem;
+    line-height: 1.25;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .row-sub {
+    font-size: 0.76rem;
+    line-height: 1.3;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .row-sub:has(.album-link) {
+    white-space: normal;
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical;
+  }
+
+  .row-sub .album-link {
+    max-width: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    vertical-align: bottom;
+    text-align: left;
+  }
+
+  .row-actions .btn-sm {
+    padding: 0.3rem 0.65rem;
+    font-size: 0.8rem;
+  }
+
+  /* Compact mini-player */
+  .player-bar {
+    grid-template-columns: minmax(0, 1fr) auto;
+    grid-template-areas:
+      "now transport"
+      "progress progress"
+      "status status";
+    gap: 0.3rem 0.5rem;
+    padding: 0.45rem 0.75rem calc(0.45rem + env(safe-area-inset-bottom, 0px));
+    align-items: center;
+  }
+
+  .now-playing {
+    grid-area: now;
+    gap: 0.55rem;
+    min-width: 0;
+  }
+
+  .now-art {
+    width: 40px;
+    height: 40px;
+  }
+
+  .now-title {
+    font-size: 0.85rem;
+    line-height: 1.25;
+  }
+
+  .now-subtitle {
+    font-size: 0.75rem;
+    line-height: 1.25;
+  }
+
+  .now-album {
+    display: none;
+  }
+
+  .player-controls {
+    display: contents;
+  }
+
+  .transport {
+    grid-area: transport;
+    gap: 0.2rem;
+  }
+
+  .transport .btn-icon {
+    width: 34px;
+    height: 34px;
+    padding: 0;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  #prev-btn,
+  #next-btn {
+    width: 30px;
+    background: transparent;
+    border-color: transparent;
+  }
+
+  .transport .icon {
+    width: 18px;
+    height: 18px;
+  }
+
+  .progress-row {
+    grid-area: progress;
+    gap: 0.4rem;
+    font-size: 0.7rem;
+    line-height: 1;
+  }
+
+  #seek-slider {
+    height: 4px;
+    margin: 5px 0;
+  }
+
+  .player-extra {
+    grid-area: status;
+    display: none;
+    align-items: flex-start;
+  }
+
+  .player-extra.is-error {
+    display: flex;
+  }
+
+  .player-extra.is-error .device-status {
+    color: var(--danger-border);
+    font-size: 0.75rem;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    max-width: 100%;
+  }
+}
