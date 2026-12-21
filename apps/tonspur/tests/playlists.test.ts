@@ -91,8 +91,8 @@ describe('Spotify Web API playlist endpoints (mocked fetch)', () => {
   let fetchMock: ReturnType<typeof vi.fn>;
 
   beforeEach(() => {
-    const sessionStorageMock = createMemoryStorage();
-    sessionStorageMock.setItem(
+    const localStorageMock = createMemoryStorage();
+    localStorageMock.setItem(
       'tonspur_session',
       JSON.stringify({
         accessToken: 'tok-abc',
@@ -101,8 +101,8 @@ describe('Spotify Web API playlist endpoints (mocked fetch)', () => {
         scope: SCOPES,
       }),
     );
-    vi.stubGlobal('sessionStorage', sessionStorageMock);
-    vi.stubGlobal('localStorage', createMemoryStorage());
+    vi.stubGlobal('sessionStorage', createMemoryStorage());
+    vi.stubGlobal('localStorage', localStorageMock);
 
     fetchMock = vi.fn();
     vi.stubGlobal('fetch', fetchMock);
