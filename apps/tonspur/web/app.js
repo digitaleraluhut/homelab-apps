@@ -67,6 +67,7 @@ const els = {
   timePos: document.getElementById('time-pos'),
   timeDur: document.getElementById('time-dur'),
   deviceStatus: document.getElementById('device-status'),
+  playerExtra: document.querySelector('.player-extra'),
 };
 
 let config = null;
@@ -173,6 +174,13 @@ function setPlayPause(paused) {
   els.playPauseBtn.setAttribute('aria-label', paused ? 'Play' : 'Pause');
 }
 
+function setDeviceStatus(message, isError = false) {
+  els.deviceStatus.textContent = message;
+  if (els.playerExtra) {
+    els.playerExtra.classList.toggle('is-error', isError);
+  }
+}
+
 function renderTrackList(tracks, contextUri = null) {
   const list = document.createElement('div');
   list.className = 'list';
@@ -199,7 +207,8 @@ function renderTrackList(tracks, contextUri = null) {
       sub.append(albumLink(album));
       sub.append(` · ${formatMs(track.duration_ms)}`);
     } else {
-      sub.textContent = [artists, album?.name, formatMs(track.duration_ms)].filter(Boolean).join(' · ');
+      const albumLabel = album?.uri && album.uri === contextUri ? '' : album?.name;
+      sub.textContent = [artists, albumLabel, formatMs(track.duration_ms)].filter(Boolean).join(' · ');
     }
     meta.append(title, sub);
 
@@ -613,6 +622,7 @@ function showSignedOut() {
   els.searchResults.replaceChildren();
   els.libraryResults.replaceChildren();
   els.detailContent.replaceChildren();
+  setDeviceStatus('Connecting player...', false);
 }
 
 async function enterSignedInApp() {
@@ -638,11 +648,11 @@ async function enterSignedInApp() {
 
   playerCtrl = createPlayerController(config, {
     onReady: (deviceId) => {
-      els.deviceStatus.textContent = 'Player ready';
+      setDeviceStatus('Player ready', false);
       transferPlayback(config, deviceId).catch(() => {});
     },
     onNotReady: () => {
-      els.deviceStatus.textContent = 'Player offline';
+      setDeviceStatus('Player offline', true);
     },
     onStateChange: (state) => {
       updateNowPlaying(state);
@@ -651,6 +661,7 @@ async function enterSignedInApp() {
       showNotice(reason, 'error', 'video-blocked-notice');
     },
     onError: (message) => {
+      setDeviceStatus(message, true);
       showNotice(message, 'error', 'player-error');
     },
   });
@@ -658,6 +669,7 @@ async function enterSignedInApp() {
   try {
     await playerCtrl.init();
   } catch (err) {
+    setDeviceStatus(err.message, true);
     showNotice(err.message, 'error', 'player-error');
   }
 }
