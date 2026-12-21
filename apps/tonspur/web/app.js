@@ -34,11 +34,6 @@ import {
   transferPlayback,
 } from './spotify.js';
 
-const SPOTIFY_SVG =
-  '<svg class="spotify-logo-sm" viewBox="0 0 24 24" aria-hidden="true" focusable="false">' +
-  '<path fill="currentColor" d="M12 1.5C6.2 1.5 1.5 6.2 1.5 12S6.2 22.5 12 22.5 22.5 17.8 22.5 12 17.8 1.5 12 1.5zm4.82 15.14a.75.75 0 0 1-1.03.25c-2.82-1.72-6.37-2.11-10.55-1.16a.75.75 0 1 1-.33-1.46c4.57-1.04 8.49-.6 11.66 1.34a.75.75 0 0 1 .25 1.03zm1.47-3.27a.94.94 0 0 1-1.29.31c-3.23-1.99-8.15-2.56-11.97-1.4a.94.94 0 1 1-.55-1.8c4.36-1.32 9.79-.68 13.5 1.6a.94.94 0 0 1 .31 1.29zm.13-3.4c-3.87-2.3-10.26-2.51-13.96-1.39a1.12 1.12 0 1 1-.65-2.15c4.25-1.29 11.31-1.04 15.77 1.61a1.12 1.12 0 0 1-1.16 1.93z"/>' +
-  '</svg>';
-
 const els = {
   notices: document.getElementById('notices'),
   authView: document.getElementById('auth-view'),
@@ -64,7 +59,6 @@ const els = {
   nowArt: document.getElementById('now-art'),
   nowTitle: document.getElementById('now-title'),
   nowSubtitle: document.getElementById('now-subtitle'),
-  nowSpotifyLink: document.getElementById('now-spotify-link'),
   prevBtn: document.getElementById('prev-btn'),
   playPauseBtn: document.getElementById('play-pause-btn'),
   nextBtn: document.getElementById('next-btn'),
@@ -72,7 +66,6 @@ const els = {
   timePos: document.getElementById('time-pos'),
   timeDur: document.getElementById('time-dur'),
   deviceStatus: document.getElementById('device-status'),
-  volumeSlider: document.getElementById('volume-slider'),
 };
 
 let config = null;
@@ -118,22 +111,6 @@ function formatMs(ms) {
 function firstImageUrl(images) {
   if (!Array.isArray(images) || images.length === 0) return '';
   return images[0]?.url || '';
-}
-
-function spotifyExternalUrl(item, fallbackType, fallbackId) {
-  if (item?.external_urls?.spotify) return item.external_urls.spotify;
-  if (fallbackType && fallbackId) return `https://open.spotify.com/${fallbackType}/${fallbackId}`;
-  return 'https://open.spotify.com';
-}
-
-function createSpotifyLink(href) {
-  const a = document.createElement('a');
-  a.className = 'spotify-link';
-  a.href = href;
-  a.target = '_blank';
-  a.rel = 'noopener noreferrer';
-  a.innerHTML = `${SPOTIFY_SVG}<span>Spotify</span>`;
-  return a;
 }
 
 function createArtImg(url, alt, className) {
@@ -216,7 +193,7 @@ function renderTrackList(tracks, contextUri = null) {
         playPayload({ uris: [track.uri] });
       }
     });
-    actions.append(playBtn, createSpotifyLink(spotifyExternalUrl(track, 'track', track.id)));
+    actions.append(playBtn);
 
     row.append(meta, actions);
     list.appendChild(row);
@@ -254,7 +231,7 @@ function renderEpisodeList(episodes) {
     playBtn.className = 'btn btn-primary btn-sm';
     playBtn.textContent = 'Play';
     playBtn.addEventListener('click', () => playPayload({ uris: [ep.uri] }));
-    actions.append(playBtn, createSpotifyLink(spotifyExternalUrl(ep, 'episode', ep.id)));
+    actions.append(playBtn);
 
     row.append(meta, actions);
     list.appendChild(row);
@@ -263,7 +240,7 @@ function renderEpisodeList(episodes) {
   return list;
 }
 
-function renderCardGrid(items, { getSubtitle, onOpen, onPlay, fallbackType }) {
+function renderCardGrid(items, { getSubtitle, onOpen, onPlay }) {
   const grid = document.createElement('div');
   grid.className = 'card-grid';
 
@@ -302,7 +279,6 @@ function renderCardGrid(items, { getSubtitle, onOpen, onPlay, fallbackType }) {
       actions.appendChild(playBtn);
     }
 
-    actions.appendChild(createSpotifyLink(spotifyExternalUrl(item, fallbackType, item.id)));
     card.append(title, sub, actions);
     grid.appendChild(card);
   }
@@ -446,7 +422,6 @@ async function runSearch(query) {
           getSubtitle: (a) => (a.artists || []).map((x) => x.name).join(', '),
           onOpen: openAlbumDetail,
           onPlay: (a) => playPayload({ context_uri: a.uri }),
-          fallbackType: 'album',
         }),
       );
     }
@@ -458,7 +433,6 @@ async function runSearch(query) {
           getSubtitle: (p) => p.owner?.display_name || 'Playlist',
           onOpen: openPlaylistDetail,
           onPlay: (p) => playPayload({ context_uri: p.uri }),
-          fallbackType: 'playlist',
         }),
       );
     }
@@ -469,7 +443,6 @@ async function runSearch(query) {
         renderCardGrid(audioShows, {
           getSubtitle: (s) => s.publisher || 'Audio podcast',
           onOpen: openShowDetail,
-          fallbackType: 'show',
         }),
       );
     }
@@ -513,7 +486,6 @@ async function loadLibrary(section) {
           getSubtitle: (a) => (a.artists || []).map((x) => x.name).join(', '),
           onOpen: openAlbumDetail,
           onPlay: (a) => playPayload({ context_uri: a.uri }),
-          fallbackType: 'album',
         }),
       );
     } else if (section === 'playlists') {
@@ -528,7 +500,6 @@ async function loadLibrary(section) {
           getSubtitle: (p) => p.owner?.display_name || 'Playlist',
           onOpen: openPlaylistDetail,
           onPlay: (p) => playPayload({ context_uri: p.uri }),
-          fallbackType: 'playlist',
         }),
       );
     } else if (section === 'shows') {
@@ -542,7 +513,6 @@ async function loadLibrary(section) {
         renderCardGrid(shows, {
           getSubtitle: (s) => s.publisher || 'Audio podcast',
           onOpen: openShowDetail,
-          fallbackType: 'show',
         }),
       );
     } else if (section === 'episodes') {
@@ -566,7 +536,6 @@ function updateNowPlaying(state) {
       els.nowTitle.textContent = 'Playback blocked';
       els.nowSubtitle.textContent = 'Video content is not permitted';
       els.nowArt.hidden = true;
-      els.nowSpotifyLink.hidden = true;
     }
     return;
   }
@@ -588,8 +557,6 @@ function updateNowPlaying(state) {
   }
 
   const itemType = track.type === 'episode' ? 'episode' : 'track';
-  els.nowSpotifyLink.href = spotifyExternalUrl(track, itemType, track.id);
-  els.nowSpotifyLink.hidden = false;
 
   els.playPauseBtn.textContent = state.paused ? 'Play' : 'Pause';
   currentDurationMs = Number(state.duration || track.duration_ms || 0);
@@ -703,9 +670,6 @@ function bindEvents() {
   els.nextBtn.addEventListener('click', () => playerCtrl?.nextTrack());
   els.seekSlider.addEventListener('change', () => {
     playerCtrl?.seek(Number(els.seekSlider.value));
-  });
-  els.volumeSlider.addEventListener('input', () => {
-    playerCtrl?.setVolume(Number(els.volumeSlider.value) / 100);
   });
 }
 

@@ -28,6 +28,17 @@ Tonspur lets a person sign in directly in the browser with their own Spotify Pre
 | Redirect URI rules | Non-loopback web redirect URIs must use `https://` and match registered URIs character-for-character; `localhost` is disallowed (local development must use `http://127.0.0.1:<port>/...` or `http://[::1]:<port>/...`) | <https://developer.spotify.com/documentation/web-api/concepts/redirect_uri> |
 | **Unverified in official docs** | (1) Exact runtime behavior of Web Playback SDK when playing a video podcast episode (`media_type` value vs. audio-only vs. error) — needs live test. (2) Exhaustive enum values of `Show.media_type` (`"mixed"` and `"video"` are from empirical reports, not a closed enum in docs). (3) Exact Personal Tier `403` scope on followed playlists and exact post-Dec-2026 endpoint restrictions. (4) Exact numeric quota/rate-limit thresholds. (5) Exact minimum browser versions on the SDK Supported Browsers table. (6) Whether PKCE refresh always rotates/invalidates the prior `refresh_token` (handled defensively). | Checked against `developer.spotify.com` (2026-12-20) |
 
+## Browsers (tested by the owner, 2026-12-21)
+
+- **Works:** Safari on iOS. Volume comes from the device (the app has no volume control).
+- The app has no links to Spotify's own player and no Spotify logo (owner, 2026-12-21), so nothing leads
+  to video; only the text "Powered by Spotify" remains.
+- **Does not play: Firefox** (macOS), also with Enhanced Tracking Protection off: login and library
+  work, but the license request of Spotify's embedded player
+  (`POST https://api.spotify.com/v1/widevine-license/v1/audio/license`) returns 403 and the SDK reports
+  `playback_error`. open.spotify.com plays in the same browser, so Spotify refuses the license to the
+  embedded SDK there; the cause is not documented by Spotify. Use Safari or a Chromium browser.
+
 ## Owner setup
 
 ### 1. Create the Spotify app
