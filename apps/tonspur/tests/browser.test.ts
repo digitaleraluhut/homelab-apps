@@ -1,0 +1,407 @@
+import { accessSync, constants, mkdirSync, mkdtempSync, readdirSync, rmSync } from 'node:fs';
+import * as os from 'node:os';
+import * as path from 'node:path';
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { startFakeSpotify, type FakeSpotifyServer } from './fake-spotify';
+import { startStaticWebServer, type StaticWebServer } from './static-server';
+
+// Black-box browser contract tests using playwright-core against apps/tonspur/web
+// and the local fake Spotify server. Skipped cleanly with a message only when no
+// browser binary is available.
+
+type BrowserLike = {
+  newContext(): Promise<any>;
+  close(): Promise<void>;
+};
+
+function isExecutable(p: string): boolean {
+  try {
+    accessSync(p, constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function findInPath(names: string[]): string[] {
+  const dirs = (process.env.PATH || '').split(path.delimiter).filter(Boolean);
+  const found: string[] = [];
+  for (const name of names) {
+    for (const dir of dirs) {
+      const candidate = path.join(dir, name);
+      if (isExecutable(candidate)) {
+        found.push(candidate);
+        break;
+      }
+    }
+  }
+  return found;
+}
+
+function findBrowsersUnder(root: string, maxDepth = 4): string[] {
+  const targets = new Set(['chrome', 'chromium', 'chromium-browser', 'chrome-headless-shell', 'headless_shell']);
+  const found: string[] = [];
+  const walk = (dir: string, depth: number) => {
+    if (depth > maxDepth) return;
+    let entries;
+    try {
+      entries = readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        walk(full, depth + 1);
+      } else if ((entry.isFile() || entry.isSymbolicLink()) && targets.has(entry.name) && isExecutable(full)) {
+        found.push(full);
+      }
+    }
+  };
+  walk(root, 0);
+  return found;
+}
+
+async function launchBrowser(): Promise<{
+  browser: BrowserLike | null;
+  chromeHome: string;
+  label: string;
+  reason: string;
+}> {
+  let playwright: any;
+  try {
+    playwright = await import('playwright-core');
+  } catch (err) {
+    return { browser: null, chromeHome: '', label: '', reason: `playwright-core is not installed (${String(err)})` };
+  }
+
+  const chromium = playwright.chromium;
+  const attempts: Array<{ label: string; opts: Record<string, unknown> }> = [];
+  if (process.env.CHROME_PATH) {
+    attempts.push({
+      label: `CHROME_PATH=${process.env.CHROME_PATH}`,
+      opts: { headless: true, executablePath: process.env.CHROME_PATH },
+    });
+  } else {
+    const home = os.homedir();
+    const discovered = [
+      ...findInPath(['chromium', 'chromium-browser', 'google-chrome', 'google-chrome-stable']),
+      ...findBrowsersUnder(path.join(home, '.agent-browser')),
+      ...findBrowsersUnder(path.join(home, '.cache', 'ms-playwright')),
+    ];
+    for (const bin of discovered) {
+      attempts.push({ label: bin, opts: { headless: true, executablePath: bin } });
+    }
+    attempts.push({ label: 'channel "chrome"', opts: { headless: true, channel: 'chrome' } });
+    attempts.push({ label: 'Playwright default chromium', opts: { headless: true } });
+  }
+
+  const chromeHome = mkdtempSync(path.join(os.tmpdir(), 'tonspur-chrome-'));
+  const chromeEnv: Record<string, string> = {};
+  for (const [k, v] of Object.entries(process.env)) {
+    if (v !== undefined) chromeEnv[k] = v;
+  }
+  chromeEnv.HOME = chromeHome;
+  chromeEnv.XDG_CONFIG_HOME = path.join(chromeHome, 'config');
+  chromeEnv.XDG_CACHE_HOME = path.join(chromeHome, 'cache');
+  mkdirSync(chromeEnv.XDG_CONFIG_HOME, { recursive: true });
+  mkdirSync(chromeEnv.XDG_CACHE_HOME, { recursive: true });
+
+  const errors: string[] = [];
+  const launchVariants: Array<{ label: string; extra: Record<string, unknown> }> = [
+    { label: 'default', extra: { headless: true } },
+    {
+      label: '--headless=new --no-sandbox --disable-gpu --use-gl=disabled',
+      extra: {
+        headless: false,
+        args: ['--headless=new', '--no-sandbox', '--disable-setuid-sandbox', '--disable-gpu', '--use-gl=disabled'],
+      },
+    },
+  ];
+
+  for (const attempt of attempts) {
+    for (const variant of launchVariants) {
+      let candidate: BrowserLike | null = null;
+      try {
+        const opts = {
+          ...attempt.opts,
+          ...variant.extra,
+          env: chromeEnv,
+          timeout: 5000,
+        };
+        candidate = await chromium.launch(opts);
+        // Probe that a renderer page can start and stay alive (inside Landlock/seccomp sandboxes,
+        // launch() can succeed while the renderer/GPU requires --no-sandbox --use-gl=disabled).
+        const probeCtx = await candidate.newContext();
+        const probePage = await Promise.race([
+          probeCtx.newPage(),
+          new Promise<never>((_, reject) =>
+            setTimeout(() => reject(new Error('probe newPage timed out')), 3000),
+          ),
+        ]);
+        await probePage.goto('about:blank', { timeout: 3000 });
+        await probePage.waitForTimeout(250);
+        await probeCtx.close();
+        return { browser: candidate, chromeHome, label: `${attempt.label} (${variant.label})`, reason: '' };
+      } catch (err) {
+        if (candidate) await candidate.close().catch(() => {});
+        errors.push(`${attempt.label} [${variant.label}]: ${(err as Error).message.split('\n')[0]}`);
+      }
+    }
+  }
+  rmSync(chromeHome, { recursive: true, force: true });
+  return { browser: null, chromeHome: '', label: '', reason: `no browser could be launched (${errors.join('; ')})` };
+}
+
+const WEB_DIR = path.resolve(__dirname, '../web');
+
+let fake: FakeSpotifyServer;
+let web: StaticWebServer;
+let browser: BrowserLike | null = null;
+let chromeHomeDir = '';
+let skipReason = '';
+
+async function waitForCondition(check: () => boolean, timeoutMs = 2000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!check()) {
+    if (Date.now() > deadline) throw new Error('Timed out waiting for expected fake Spotify request');
+    await new Promise((r) => setTimeout(r, 20));
+  }
+}
+
+async function signIn(page: any): Promise<void> {
+  await page.goto(web.baseUrl);
+  await page.click('#login-btn');
+  await page.waitForSelector('#app-view:not([hidden])');
+  await page.waitForFunction(
+    () => document.querySelector('#device-status')?.textContent?.includes('Player ready'),
+  );
+  await waitForCondition(() => fake.transferRequests.length >= 1);
+}
+
+beforeAll(async () => {
+  fake = await startFakeSpotify();
+  web = await startStaticWebServer(WEB_DIR, (origin) => ({
+    clientId: 'test-client-id',
+    redirectUri: `${origin}/callback`,
+    accountsBase: fake.accountsBase,
+    apiBase: fake.apiBase,
+    sdkUrl: fake.sdkUrl,
+  }));
+
+  const launched = await launchBrowser();
+  browser = launched.browser;
+  chromeHomeDir = launched.chromeHome;
+  skipReason = launched.reason;
+  if (!browser) {
+    console.warn(`[tonspur browser tests] Skipping browser tests: ${skipReason}`);
+  } else {
+    console.info(`[tonspur browser tests] Using browser: ${launched.label}`);
+  }
+}, 20_000);
+
+beforeEach(() => {
+  fake.reset();
+});
+
+afterAll(async () => {
+  if (browser) await browser.close();
+  if (chromeHomeDir) rmSync(chromeHomeDir, { recursive: true, force: true });
+  if (web) await web.close();
+  if (fake) await fake.close();
+});
+
+describe('tonspur browser contract tests', () => {
+  it('completes PKCE login (state verified, code_verifier verified by fake) and refreshes expired tokens', async (ctx) => {
+    if (!browser) {
+      ctx.skip();
+      return;
+    }
+
+    const context = await browser.newContext();
+    const page = await context.newPage();
+    try {
+      // 1. State mismatch on callback must be rejected without exchanging a code.
+      await page.goto(`${web.baseUrl}/callback?code=bogus&state=tampered`);
+      await page.waitForSelector('[data-testid="auth-error"]');
+      expect(await page.textContent('[data-testid="auth-error"]')).toMatch(/state mismatch/i);
+      expect(fake.tokenExchanges).toHaveLength(0);
+
+      // 2. Real PKCE login round-trip.
+      await signIn(page);
+      expect(await page.textContent('#user-name')).toBe('Test Listener');
+      expect(await page.textContent('.attribution')).toContain('Powered by Spotify');
+      expect(fake.tokenExchanges).toEqual([{ grantType: 'authorization_code', verifierVerified: true }]);
+
+      // 3. Force 401 on the next API call to verify transparent refresh_token grant.
+      fake.forceNextUnauthorized = true;
+      await page.fill('#search-input', 'Quiet');
+      await page.click('#search-btn');
+      await page.waitForSelector('#search-results .result-group');
+      expect(fake.refreshCount).toBe(1);
+    } finally {
+      await context.close();
+    }
+  });
+
+  it('excludes video and mixed shows from search results, enforces limit <= 10, and renders no video/iframe', async (ctx) => {
+    if (!browser) {
+      ctx.skip();
+      return;
+    }
+
+    const context = await browser.newContext();
+    const page = await context.newPage();
+    try {
+      await signIn(page);
+      await page.fill('#search-input', 'show');
+      await page.click('#search-btn');
+      await page.waitForSelector('#search-results .result-group');
+
+      const resultsText = (await page.textContent('#search-results')) || '';
+      expect(resultsText).toContain('Quiet Frequencies');
+      expect(resultsText).toContain('Midnight Signal');
+      expect(resultsText).not.toContain('Studio Cameras Live');
+      expect(resultsText).not.toContain('Hybrid Talk Show');
+
+      expect(fake.searchRequests).toHaveLength(1);
+      expect(fake.searchRequests[0].limit).toBeLessThanOrEqual(10);
+
+      // Cover art and Spotify attribution links present; no <video> and no non-SDK <iframe>.
+      expect(await page.locator('video').count()).toBe(0);
+      expect(await page.locator('iframe:not([src^="https://sdk.scdn.co/"])').count()).toBe(0);
+      expect(await page.locator('#search-results img').count()).toBeGreaterThan(0);
+      expect(await page.locator('#search-results a[href^="https://open.spotify.com/"]').count()).toBeGreaterThan(0);
+    } finally {
+      await context.close();
+    }
+  });
+
+  it('plays an audio podcast episode via PUT /v1/me/player/play on the SDK device', async (ctx) => {
+    if (!browser) {
+      ctx.skip();
+      return;
+    }
+
+    const context = await browser.newContext();
+    const page = await context.newPage();
+    try {
+      await signIn(page);
+      await page.fill('#search-input', 'Quiet');
+      await page.click('#search-btn');
+      await page.waitForSelector('#search-results .card');
+
+      // Open the audio show "Quiet Frequencies"
+      const showCard = page.locator('#search-results .card', { hasText: 'Quiet Frequencies' });
+      await showCard.getByRole('button', { name: 'Open' }).click();
+
+      const episodeRow = page.locator('#detail-content .list-row', { hasText: 'Episode 1: Tape Hiss' });
+      await episodeRow.waitFor();
+      await episodeRow.getByRole('button', { name: 'Play' }).click();
+
+      await waitForCondition(() => fake.playRequests.length >= 1);
+      expect(fake.playRequests).toHaveLength(1);
+      expect(fake.playRequests[0]).toMatchObject({
+        deviceId: 'fake-device-1',
+        body: { uris: ['spotify:episode:ep-audio-1'] },
+      });
+    } finally {
+      await context.close();
+    }
+  });
+
+  it('pauses immediately and shows a notice when the player emits media_type "video"', async (ctx) => {
+    if (!browser) {
+      ctx.skip();
+      return;
+    }
+
+    const context = await browser.newContext();
+    const page = await context.newPage();
+    try {
+      await signIn(page);
+
+      await page.evaluate(() => {
+        (window as any).__fakeSpotifyPlayer.emit('player_state_changed', {
+          paused: false,
+          position: 1000,
+          duration: 60000,
+          track_window: {
+            current_track: {
+              id: 'ep-video-sneaky',
+              uri: 'spotify:episode:ep-video-sneaky',
+              type: 'episode',
+              media_type: 'video',
+              name: 'Sneaky Video Episode',
+              artists: [],
+              album: { name: 'Video Show', images: [] },
+            },
+          },
+        });
+      });
+
+      const notice = page.locator('[data-testid="video-blocked-notice"]');
+      await notice.waitFor();
+      expect(await notice.textContent()).toMatch(/video/i);
+      const pauses = await page.evaluate(() => (window as any).__fakeSpotifySdkLog.pauses);
+      expect(pauses).toBeGreaterThanOrEqual(1);
+    } finally {
+      await context.close();
+    }
+  });
+
+  it('shows a clear error message when opening a playlist that returns 403', async (ctx) => {
+    if (!browser) {
+      ctx.skip();
+      return;
+    }
+
+    const context = await browser.newContext();
+    const page = await context.newPage();
+    try {
+      await signIn(page);
+      await page.click('#tab-library');
+      await page.click('.subtab[data-lib="playlists"]');
+
+      const forbiddenCard = page.locator('#library-results .card', { hasText: 'Editorial Mix' });
+      await forbiddenCard.waitFor();
+      await forbiddenCard.getByRole('button', { name: 'Open' }).click();
+
+      const alert = page.locator('[data-testid="playlist-forbidden"]');
+      await alert.waitFor();
+      expect(await alert.textContent()).toMatch(/403/);
+    } finally {
+      await context.close();
+    }
+  });
+
+  it('clears the session and disconnects the player on logout', async (ctx) => {
+    if (!browser) {
+      ctx.skip();
+      return;
+    }
+
+    const context = await browser.newContext();
+    const page = await context.newPage();
+    try {
+      await signIn(page);
+      await page.click('#logout-btn');
+      await page.waitForSelector('#auth-view:not([hidden])');
+
+      const stateAfterLogout = await page.evaluate(() => ({
+        sessionLen: sessionStorage.length,
+        localLen: localStorage.length,
+        disconnects: (window as any).__fakeSpotifySdkLog?.disconnects ?? 0,
+      }));
+      expect(stateAfterLogout.sessionLen).toBe(0);
+      expect(stateAfterLogout.localLen).toBe(0);
+      expect(stateAfterLogout.disconnects).toBeGreaterThanOrEqual(1);
+
+      // Reload stays signed out.
+      await page.reload();
+      await page.waitForSelector('#auth-view:not([hidden])');
+    } finally {
+      await context.close();
+    }
+  });
+});

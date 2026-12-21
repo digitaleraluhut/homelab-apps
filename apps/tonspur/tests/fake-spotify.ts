@@ -1,0 +1,661 @@
+import { createHash } from 'node:crypto';
+import * as http from 'node:http';
+import type { AddressInfo } from 'node:net';
+
+export interface PlayRecord {
+  deviceId: string | null;
+  body: Record<string, unknown>;
+  token: string;
+}
+
+export interface SearchRecord {
+  q: string | null;
+  type: string | null;
+  limit: number | null;
+}
+
+export interface TokenExchangeRecord {
+  grantType: string;
+  verifierVerified: boolean;
+}
+
+export interface FakeSpotifyServer {
+  baseUrl: string;
+  accountsBase: string;
+  apiBase: string;
+  sdkUrl: string;
+  playRequests: PlayRecord[];
+  transferRequests: Array<{ device_ids: string[]; play: boolean }>;
+  searchRequests: SearchRecord[];
+  tokenExchanges: TokenExchangeRecord[];
+  refreshCount: number;
+  forceNextUnauthorized: boolean;
+  reset(): void;
+  close(): Promise<void>;
+}
+
+interface PendingCode {
+  clientId: string;
+  redirectUri: string;
+  codeChallenge: string;
+  scope: string;
+}
+
+function sha256Base64Url(input: string): string {
+  return createHash('sha256')
+    .update(input)
+    .digest('base64')
+    .replace(/=/g, '')
+    .replace(/\+/g, '-')
+    .replace(/\//g, '_');
+}
+
+function readBody(req: http.IncomingMessage): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    req.on('data', (c: Buffer) => chunks.push(c));
+    req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+    req.on('error', reject);
+  });
+}
+
+function sendJson(res: http.ServerResponse, status: number, body: unknown): void {
+  const payload = JSON.stringify(body);
+  res.writeHead(status, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Access-Control-Allow-Origin': '*',
+    'Access-Control-Allow-Headers': 'Authorization, Content-Type',
+    'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE, OPTIONS',
+  });
+  res.end(payload);
+}
+
+const FAKE_SDK_SCRIPT = `(() => {
+  const log = (window.__fakeSpotifySdkLog = {
+    connects: 0,
+    disconnects: 0,
+    pauses: 0,
+    toggles: 0,
+    nexts: 0,
+    previouses: 0,
+    seeks: [],
+    volumes: [],
+  });
+
+  class FakePlayer {
+    constructor(options) {
+      this.options = options;
+      this._listeners = new Map();
+      this._state = null;
+      window.__fakeSpotifyPlayer = this;
+    }
+
+    addListener(event, cb) {
+      if (!this._listeners.has(event)) this._listeners.set(event, new Set());
+      this._listeners.get(event).add(cb);
+      return true;
+    }
+
+    on(event, cb) {
+      return this.addListener(event, cb);
+    }
+
+    removeListener(event, cb) {
+      this._listeners.get(event)?.delete(cb);
+      return true;
+    }
+
+    emit(event, payload) {
+      if (event === 'player_state_changed') this._state = payload;
+      for (const cb of this._listeners.get(event) || []) {
+        cb(payload);
+      }
+    }
+
+    async connect() {
+      log.connects += 1;
+      await new Promise((resolve) => {
+        if (typeof this.options?.getOAuthToken === 'function') {
+          this.options.getOAuthToken(() => resolve());
+        } else {
+          resolve();
+        }
+      });
+      setTimeout(() => {
+        this.emit('ready', { device_id: 'fake-device-1' });
+      }, 0);
+      return true;
+    }
+
+    disconnect() {
+      log.disconnects += 1;
+    }
+
+    async pause() {
+      log.pauses += 1;
+    }
+
+    async togglePlay() {
+      log.toggles += 1;
+    }
+
+    async nextTrack() {
+      log.nexts += 1;
+    }
+
+    async previousTrack() {
+      log.previouses += 1;
+    }
+
+    async seek(pos) {
+      log.seeks.push(pos);
+    }
+
+    async setVolume(vol) {
+      log.volumes.push(vol);
+    }
+
+    async getCurrentState() {
+      return this._state;
+    }
+  }
+
+  window.Spotify = { Player: FakePlayer };
+  if (typeof window.onSpotifyWebPlaybackSDKReady === 'function') {
+    window.onSpotifyWebPlaybackSDKReady();
+  }
+})();
+`;
+
+const ART_SVG =
+  '<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64">' +
+  '<rect width="64" height="64" fill="#1db954"/>' +
+  '<circle cx="32" cy="32" r="18" fill="#121212"/>' +
+  '</svg>';
+
+export async function startFakeSpotify(): Promise<FakeSpotifyServer> {
+  const pendingCodes = new Map<string, PendingCode>();
+  const validAccessTokens = new Set<string>();
+  const validRefreshTokens = new Map<string, string>(); // refreshToken -> clientId
+  let seq = 1;
+
+  const state = {
+    playRequests: [] as PlayRecord[],
+    transferRequests: [] as Array<{ device_ids: string[]; play: boolean }>,
+    searchRequests: [] as SearchRecord[],
+    tokenExchanges: [] as TokenExchangeRecord[],
+    refreshCount: 0,
+    forceNextUnauthorized: false,
+  };
+
+  let baseUrl = '';
+
+  function fixtures() {
+    const img = (name: string) => [{ url: `${baseUrl}/art/${name}.svg`, width: 300, height: 300 }];
+
+    const audioShow = {
+      id: 'show-audio-1',
+      uri: 'spotify:show:show-audio-1',
+      type: 'show',
+      name: 'Quiet Frequencies',
+      publisher: 'Sound Lab',
+      description: 'Pure audio documentary podcast',
+      media_type: 'audio',
+      images: img('show-audio'),
+      external_urls: { spotify: 'https://open.spotify.com/show/show-audio-1' },
+      total_episodes: 1,
+    };
+
+    const videoShow = {
+      id: 'show-video-1',
+      uri: 'spotify:show:show-video-1',
+      type: 'show',
+      name: 'Studio Cameras Live',
+      publisher: 'Video Corp',
+      description: 'Video-only talk podcast',
+      media_type: 'video',
+      images: img('show-video'),
+      external_urls: { spotify: 'https://open.spotify.com/show/show-video-1' },
+      total_episodes: 1,
+    };
+
+    const mixedShow = {
+      id: 'show-mixed-1',
+      uri: 'spotify:show:show-mixed-1',
+      type: 'show',
+      name: 'Hybrid Talk Show',
+      publisher: 'Mixed Media',
+      description: 'Podcast with both audio and video episodes',
+      media_type: 'mixed',
+      images: img('show-mixed'),
+      external_urls: { spotify: 'https://open.spotify.com/show/show-mixed-1' },
+      total_episodes: 1,
+    };
+
+    const audioEpisode = {
+      id: 'ep-audio-1',
+      uri: 'spotify:episode:ep-audio-1',
+      type: 'episode',
+      name: 'Episode 1: Tape Hiss',
+      description: 'Analog tape story',
+      duration_ms: 1_800_000,
+      release_date: '2026-11-01',
+      images: img('ep-audio'),
+      external_urls: { spotify: 'https://open.spotify.com/episode/ep-audio-1' },
+      show: audioShow,
+    };
+
+    const videoEpisode = {
+      id: 'ep-video-1',
+      uri: 'spotify:episode:ep-video-1',
+      type: 'episode',
+      name: 'Video Episode Hidden',
+      description: 'Should never be listed',
+      duration_ms: 1_200_000,
+      release_date: '2026-11-02',
+      images: img('ep-video'),
+      external_urls: { spotify: 'https://open.spotify.com/episode/ep-video-1' },
+      show: videoShow,
+    };
+
+    const album = {
+      id: 'album-1',
+      uri: 'spotify:album:album-1',
+      type: 'album',
+      name: 'Test Patterns',
+      artists: [{ id: 'artist-1', name: 'The Oscillators' }],
+      images: img('album-1'),
+      external_urls: { spotify: 'https://open.spotify.com/album/album-1' },
+    };
+
+    const track = {
+      id: 'track-1',
+      uri: 'spotify:track:track-1',
+      type: 'track',
+      name: 'Midnight Signal',
+      duration_ms: 215_000,
+      is_local: false,
+      artists: [{ id: 'artist-1', name: 'The Oscillators' }],
+      album,
+      external_urls: { spotify: 'https://open.spotify.com/track/track-1' },
+    };
+
+    const playlistForbidden = {
+      id: 'playlist-403',
+      uri: 'spotify:playlist:playlist-403',
+      type: 'playlist',
+      name: 'Editorial Mix',
+      owner: { display_name: 'Spotify' },
+      images: img('playlist-403'),
+      external_urls: { spotify: 'https://open.spotify.com/playlist/playlist-403' },
+    };
+
+    const playlistAllowed = {
+      id: 'playlist-ok',
+      uri: 'spotify:playlist:playlist-ok',
+      type: 'playlist',
+      name: 'My Evening Queue',
+      owner: { display_name: 'Test Listener' },
+      images: img('playlist-ok'),
+      external_urls: { spotify: 'https://open.spotify.com/playlist/playlist-ok' },
+    };
+
+    return {
+      audioShow,
+      videoShow,
+      mixedShow,
+      audioEpisode,
+      videoEpisode,
+      album,
+      track,
+      playlistForbidden,
+      playlistAllowed,
+    };
+  }
+
+  function extractBearer(req: http.IncomingMessage): string | null {
+    const auth = req.headers.authorization;
+    if (!auth || !auth.startsWith('Bearer ')) return null;
+    return auth.slice('Bearer '.length);
+  }
+
+  const server = http.createServer(async (req, res) => {
+    const url = new URL(req.url || '/', baseUrl);
+    const pathname = url.pathname;
+
+    if (req.method === 'OPTIONS') {
+      res.writeHead(204, {
+        'Access-Control-Allow-Origin': '*',
+        'Access-Control-Allow-Headers': 'Authorization, Content-Type',
+        'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE, OPTIONS',
+      });
+      res.end();
+      return;
+    }
+
+    // Cover art SVG
+    if (req.method === 'GET' && pathname.startsWith('/art/')) {
+      res.writeHead(200, {
+        'Content-Type': 'image/svg+xml; charset=utf-8',
+        'Access-Control-Allow-Origin': '*',
+      });
+      res.end(ART_SVG);
+      return;
+    }
+
+    // Fake Web Playback SDK script
+    if (req.method === 'GET' && pathname === '/sdk/spotify-player.js') {
+      res.writeHead(200, {
+        'Content-Type': 'application/javascript; charset=utf-8',
+        'Access-Control-Allow-Origin': '*',
+      });
+      res.end(FAKE_SDK_SCRIPT);
+      return;
+    }
+
+    // Accounts: GET /accounts/authorize
+    if (req.method === 'GET' && pathname === '/accounts/authorize') {
+      const responseType = url.searchParams.get('response_type');
+      const clientId = url.searchParams.get('client_id');
+      const redirectUri = url.searchParams.get('redirect_uri');
+      const challengeMethod = url.searchParams.get('code_challenge_method');
+      const codeChallenge = url.searchParams.get('code_challenge');
+      const oauthState = url.searchParams.get('state');
+      const scope = url.searchParams.get('scope') || '';
+
+      if (
+        responseType !== 'code' ||
+        !clientId ||
+        !redirectUri ||
+        challengeMethod !== 'S256' ||
+        !codeChallenge ||
+        !oauthState
+      ) {
+        sendJson(res, 400, { error: 'invalid_request' });
+        return;
+      }
+
+      const code = `code-${seq++}`;
+      pendingCodes.set(code, { clientId, redirectUri, codeChallenge, scope });
+
+      const dest = new URL(redirectUri);
+      dest.searchParams.set('code', code);
+      dest.searchParams.set('state', oauthState);
+      res.writeHead(302, { Location: dest.toString() });
+      res.end();
+      return;
+    }
+
+    // Accounts: POST /accounts/api/token
+    if (req.method === 'POST' && pathname === '/accounts/api/token') {
+      const raw = await readBody(req);
+      const params = new URLSearchParams(raw);
+      const grantType = params.get('grant_type');
+      const clientId = params.get('client_id') || '';
+
+      if (grantType === 'authorization_code') {
+        const code = params.get('code') || '';
+        const redirectUri = params.get('redirect_uri') || '';
+        const codeVerifier = params.get('code_verifier') || '';
+        const pending = pendingCodes.get(code);
+        pendingCodes.delete(code);
+
+        if (!pending || pending.clientId !== clientId || pending.redirectUri !== redirectUri) {
+          state.tokenExchanges.push({ grantType, verifierVerified: false });
+          sendJson(res, 400, { error: 'invalid_grant', error_description: 'Invalid authorization code' });
+          return;
+        }
+
+        const expectedChallenge = sha256Base64Url(codeVerifier);
+        if (!codeVerifier || expectedChallenge !== pending.codeChallenge) {
+          state.tokenExchanges.push({ grantType, verifierVerified: false });
+          sendJson(res, 400, { error: 'invalid_grant', error_description: 'PKCE code_verifier mismatch' });
+          return;
+        }
+
+        const accessToken = `access-${seq++}`;
+        const refreshToken = `refresh-${seq++}`;
+        validAccessTokens.add(accessToken);
+        validRefreshTokens.set(refreshToken, clientId);
+        state.tokenExchanges.push({ grantType, verifierVerified: true });
+
+        sendJson(res, 200, {
+          access_token: accessToken,
+          token_type: 'Bearer',
+          scope: pending.scope,
+          expires_in: 3600,
+          refresh_token: refreshToken,
+        });
+        return;
+      }
+
+      if (grantType === 'refresh_token') {
+        const refreshToken = params.get('refresh_token') || '';
+        const expectedClient = validRefreshTokens.get(refreshToken);
+        if (!expectedClient || expectedClient !== clientId) {
+          sendJson(res, 400, { error: 'invalid_grant', error_description: 'Invalid refresh token' });
+          return;
+        }
+
+        validRefreshTokens.delete(refreshToken);
+        const nextAccess = `access-${seq++}`;
+        const nextRefresh = `refresh-${seq++}`;
+        validAccessTokens.add(nextAccess);
+        validRefreshTokens.set(nextRefresh, clientId);
+        state.refreshCount += 1;
+        state.tokenExchanges.push({ grantType, verifierVerified: true });
+
+        sendJson(res, 200, {
+          access_token: nextAccess,
+          token_type: 'Bearer',
+          expires_in: 3600,
+          refresh_token: nextRefresh,
+        });
+        return;
+      }
+
+      sendJson(res, 400, { error: 'unsupported_grant_type' });
+      return;
+    }
+
+    // Web API endpoints under /v1/
+    if (pathname.startsWith('/v1/')) {
+      const token = extractBearer(req);
+      if (state.forceNextUnauthorized) {
+        state.forceNextUnauthorized = false;
+        sendJson(res, 401, { error: { status: 401, message: 'The access token expired' } });
+        return;
+      }
+      if (!token || !validAccessTokens.has(token)) {
+        sendJson(res, 401, { error: { status: 401, message: 'Invalid access token' } });
+        return;
+      }
+
+      const f = fixtures();
+
+      if (req.method === 'GET' && pathname === '/v1/me') {
+        sendJson(res, 200, {
+          id: 'user-1',
+          display_name: 'Test Listener',
+          email: 'listener@example.org',
+          product: 'premium',
+          country: 'DE',
+          external_urls: { spotify: 'https://open.spotify.com/user/user-1' },
+        });
+        return;
+      }
+
+      if (req.method === 'GET' && pathname === '/v1/search') {
+        const limitRaw = url.searchParams.get('limit');
+        const limit = limitRaw ? Number(limitRaw) : null;
+        state.searchRequests.push({
+          q: url.searchParams.get('q'),
+          type: url.searchParams.get('type'),
+          limit,
+        });
+        if (limit !== null && limit > 10) {
+          sendJson(res, 400, { error: { status: 400, message: 'Search limit exceeds 10 in Personal Tier' } });
+          return;
+        }
+        sendJson(res, 200, {
+          tracks: { items: [f.track] },
+          albums: { items: [f.album] },
+          playlists: { items: [f.playlistAllowed, f.playlistForbidden] },
+          // Deliberately return audio, video, and mixed shows so the client must filter fail-closed.
+          shows: { items: [f.audioShow, f.videoShow, f.mixedShow] },
+        });
+        return;
+      }
+
+      if (req.method === 'GET' && pathname === '/v1/me/tracks') {
+        sendJson(res, 200, { items: [{ track: f.track }] });
+        return;
+      }
+
+      if (req.method === 'GET' && pathname === '/v1/me/albums') {
+        sendJson(res, 200, { items: [{ album: f.album }] });
+        return;
+      }
+
+      if (req.method === 'GET' && pathname === '/v1/me/playlists') {
+        sendJson(res, 200, { items: [f.playlistAllowed, f.playlistForbidden] });
+        return;
+      }
+
+      if (req.method === 'GET' && pathname === '/v1/me/shows') {
+        sendJson(res, 200, {
+          items: [{ show: f.audioShow }, { show: f.videoShow }, { show: f.mixedShow }],
+        });
+        return;
+      }
+
+      if (req.method === 'GET' && pathname === '/v1/me/episodes') {
+        sendJson(res, 200, {
+          items: [{ episode: f.audioEpisode }, { episode: f.videoEpisode }],
+        });
+        return;
+      }
+
+      if (req.method === 'GET' && pathname === '/v1/shows/show-audio-1') {
+        sendJson(res, 200, f.audioShow);
+        return;
+      }
+
+      if (req.method === 'GET' && pathname === '/v1/shows/show-audio-1/episodes') {
+        sendJson(res, 200, { items: [f.audioEpisode] });
+        return;
+      }
+
+      if (req.method === 'GET' && pathname === '/v1/shows/show-video-1') {
+        sendJson(res, 200, f.videoShow);
+        return;
+      }
+
+      if (req.method === 'GET' && pathname === '/v1/shows/show-mixed-1') {
+        sendJson(res, 200, f.mixedShow);
+        return;
+      }
+
+      if (req.method === 'GET' && pathname === '/v1/albums/album-1') {
+        sendJson(res, 200, f.album);
+        return;
+      }
+
+      if (req.method === 'GET' && pathname === '/v1/albums/album-1/tracks') {
+        sendJson(res, 200, { items: [f.track] });
+        return;
+      }
+
+      if (req.method === 'GET' && pathname === '/v1/playlists/playlist-403') {
+        sendJson(res, 200, f.playlistForbidden);
+        return;
+      }
+
+      if (req.method === 'GET' && pathname === '/v1/playlists/playlist-403/items') {
+        sendJson(res, 403, { error: { status: 403, message: 'Forbidden' } });
+        return;
+      }
+
+      if (req.method === 'GET' && pathname === '/v1/playlists/playlist-ok') {
+        sendJson(res, 200, f.playlistAllowed);
+        return;
+      }
+
+      if (req.method === 'GET' && pathname === '/v1/playlists/playlist-ok/items') {
+        sendJson(res, 200, { items: [{ item: f.track }, { item: f.audioEpisode }, { item: f.videoEpisode }] });
+        return;
+      }
+
+      if (req.method === 'PUT' && pathname === '/v1/me/player') {
+        const body = JSON.parse((await readBody(req)) || '{}');
+        state.transferRequests.push(body);
+        res.writeHead(204, { 'Access-Control-Allow-Origin': '*' });
+        res.end();
+        return;
+      }
+
+      if (req.method === 'PUT' && pathname === '/v1/me/player/play') {
+        const body = JSON.parse((await readBody(req)) || '{}');
+        state.playRequests.push({
+          deviceId: url.searchParams.get('device_id'),
+          body,
+          token,
+        });
+        res.writeHead(204, { 'Access-Control-Allow-Origin': '*' });
+        res.end();
+        return;
+      }
+
+      sendJson(res, 404, { error: { status: 404, message: `Unknown fake endpoint: ${pathname}` } });
+      return;
+    }
+
+    sendJson(res, 404, { error: 'not_found' });
+  });
+
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+  const { port } = server.address() as AddressInfo;
+  baseUrl = `http://127.0.0.1:${port}`;
+
+  return {
+    baseUrl,
+    accountsBase: `${baseUrl}/accounts`,
+    apiBase: `${baseUrl}/v1`,
+    sdkUrl: `${baseUrl}/sdk/spotify-player.js`,
+    get playRequests() {
+      return state.playRequests;
+    },
+    get transferRequests() {
+      return state.transferRequests;
+    },
+    get searchRequests() {
+      return state.searchRequests;
+    },
+    get tokenExchanges() {
+      return state.tokenExchanges;
+    },
+    get refreshCount() {
+      return state.refreshCount;
+    },
+    get forceNextUnauthorized() {
+      return state.forceNextUnauthorized;
+    },
+    set forceNextUnauthorized(v: boolean) {
+      state.forceNextUnauthorized = v;
+    },
+    reset() {
+      pendingCodes.clear();
+      validAccessTokens.clear();
+      validRefreshTokens.clear();
+      state.playRequests = [];
+      state.transferRequests = [];
+      state.searchRequests = [];
+      state.tokenExchanges = [];
+      state.refreshCount = 0;
+      state.forceNextUnauthorized = false;
+    },
+    close() {
+      return new Promise<void>((resolve, reject) => server.close((err) => (err ? reject(err) : resolve())));
+    },
+  };
+}

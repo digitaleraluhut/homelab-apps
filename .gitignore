@@ -5,6 +5,7 @@ Pulumi.dev.yaml/
 # Compiled TypeScript
 dist/
 *.js
+!apps/tonspur/web/*.js
 *.d.ts
 *.js.map
 
