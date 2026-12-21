@@ -685,6 +685,16 @@ async function boot() {
     return;
   }
 
+  // Spotify's license server refuses Widevine licenses to the embedded player in Firefox (403 on
+  // widevine-license, 2026-12-21), while Safari (FairPlay) plays. Say so before anyone tries.
+  if (/Firefox\//.test(navigator.userAgent)) {
+    showNotice(
+      'Playback does not work in Firefox: Spotify refuses the playback license to embedded players there. Please use Safari or Chrome.',
+      'warn',
+      'firefox-notice',
+    );
+  }
+
   const params = new URLSearchParams(window.location.search);
   const isCallback = window.location.pathname === '/callback' || params.has('code') || params.has('error');
 

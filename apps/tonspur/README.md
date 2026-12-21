@@ -38,6 +38,9 @@ Tonspur lets a person sign in directly in the browser with their own Spotify Pre
   (`POST https://api.spotify.com/v1/widevine-license/v1/audio/license`) returns 403 and the SDK reports
   `playback_error`. open.spotify.com plays in the same browser, so Spotify refuses the license to the
   embedded SDK there; the cause is not documented by Spotify. Use Safari or a Chromium browser.
+  The app shows Firefox users a notice when it opens. Why Safari plays: Spotify's embedded player
+  (`sdk.scdn.co/embedded/index.js`) uses FairPlay in Safari (`fairplay-license`), PlayReady in Edge on
+  Windows and Widevine in Firefox and Chrome; only the Widevine license is refused here.
 
 ## Owner setup
 

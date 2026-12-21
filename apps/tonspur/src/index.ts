@@ -96,6 +96,9 @@ http {
     add_header Referrer-Policy strict-origin-when-cross-origin always;
     add_header X-Frame-Options DENY always;
     add_header Content-Security-Policy "${CSP}" always;
+    # Revalidate every file on each load: a browser that mixed a cached app.js with a newer
+    # index.html broke after an update (Safari, 2026-12-21). ETags keep the checks cheap.
+    add_header Cache-Control "no-cache" always;
     location = /healthz { access_log off; default_type text/plain; return 200 "ok\\n"; }
     location = /config.json { add_header Cache-Control "no-store" always; try_files $uri =404; }
     location / { try_files $uri /index.html; }

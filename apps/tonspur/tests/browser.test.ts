@@ -10,7 +10,7 @@ import { startStaticWebServer, type StaticWebServer } from './static-server';
 // browser binary is available.
 
 type BrowserLike = {
-  newContext(): Promise<any>;
+  newContext(options?: Record<string, unknown>): Promise<any>;
   close(): Promise<void>;
 };
 
@@ -404,6 +404,30 @@ describe('tonspur browser contract tests', () => {
       await page.waitForSelector('#auth-view:not([hidden])');
     } finally {
       await context.close();
+    }
+  });
+
+  it('tells Firefox users up front that playback will not work there, and nobody else', async (ctx) => {
+    if (!browser) {
+      ctx.skip();
+      return;
+    }
+    const firefoxUa = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 14.7; rv:133.0) Gecko/20100101 Firefox/133.0';
+    const firefox = await browser.newContext({ userAgent: firefoxUa });
+    const other = await browser.newContext();
+    try {
+      const ffPage = await firefox.newPage();
+      await ffPage.goto(`${web.baseUrl}/`);
+      await ffPage.waitForSelector('[data-testid="firefox-notice"]');
+      expect(await ffPage.textContent('[data-testid="firefox-notice"]')).toMatch(/Firefox/);
+
+      const page = await other.newPage();
+      await page.goto(`${web.baseUrl}/`);
+      await page.waitForLoadState('networkidle');
+      expect(await page.locator('[data-testid="firefox-notice"]').count()).toBe(0);
+    } finally {
+      await firefox.close();
+      await other.close();
     }
   });
 });
