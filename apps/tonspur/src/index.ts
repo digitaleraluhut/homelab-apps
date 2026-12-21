@@ -93,7 +93,7 @@ http {
     root /usr/share/nginx/html;
     index index.html;
     add_header X-Content-Type-Options nosniff always;
-    add_header Referrer-Policy no-referrer always;
+    add_header Referrer-Policy strict-origin-when-cross-origin always;
     add_header X-Frame-Options DENY always;
     add_header Content-Security-Policy "${CSP}" always;
     location = /healthz { access_log off; default_type text/plain; return 200 "ok\\n"; }
