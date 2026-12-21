@@ -465,11 +465,27 @@ function renderCardGrid(items, { getSubtitle, onOpen, onPlay, getExtraAction }) 
     card.className = 'card';
 
     const artUrl = firstImageUrl(item.images);
-    if (artUrl) card.appendChild(createArtImg(artUrl, item.name, 'card-art'));
+    if (onOpen) {
+      const trigger = document.createElement('button');
+      trigger.type = 'button';
+      trigger.className = 'card-open-trigger';
+      if (artUrl) trigger.appendChild(createArtImg(artUrl, '', 'card-art'));
 
-    const title = document.createElement('div');
-    title.className = 'card-title';
-    title.textContent = item.name;
+      const title = document.createElement('span');
+      title.className = 'card-title';
+      title.textContent = item.name;
+      trigger.appendChild(title);
+      trigger.addEventListener('click', () => onOpen(item));
+      card.appendChild(trigger);
+    } else {
+      if (artUrl) card.appendChild(createArtImg(artUrl, item.name, 'card-art'));
+
+      const title = document.createElement('div');
+      title.className = 'card-title';
+      title.textContent = item.name;
+      card.appendChild(title);
+    }
+
     const sub = document.createElement('div');
     sub.className = 'card-sub';
     sub.textContent = getSubtitle(item);
@@ -500,7 +516,7 @@ function renderCardGrid(items, { getSubtitle, onOpen, onPlay, getExtraAction }) 
       if (extraBtn) actions.appendChild(extraBtn);
     }
 
-    card.append(title, sub, actions);
+    card.append(sub, actions);
     grid.appendChild(card);
   }
 

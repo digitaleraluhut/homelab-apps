@@ -1385,4 +1385,104 @@ describe('tonspur browser contract tests', () => {
       await context.close();
     }
   });
+
+  it('opens playlists and albums via cover click, title click, and keyboard in Search and Library without affecting Play buttons', async (ctx) => {
+    if (!browser) {
+      ctx.skip();
+      return;
+    }
+
+    const context = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+    const page = await context.newPage();
+    try {
+      await signIn(page);
+
+      // 1. Search view: Playlist card cover click, title click, keyboard Enter, and Play isolation.
+      await page.fill('#search-input', 'test');
+      await page.click('#search-btn');
+      await page.waitForSelector('#search-results .card');
+
+      const searchPlaylistCard = page.locator('#search-results .card', { hasText: 'My Evening Queue' });
+      const searchAlbumCard = page.locator('#search-results .card', { hasText: 'Test Patterns' });
+
+      // Clicking Play on a playlist card only starts playback and keeps detail closed.
+      await searchPlaylistCard.getByRole('button', { name: 'Play', exact: true }).click();
+      await waitForCondition(() => fake.playRequests.length >= 1);
+      expect(fake.playRequests.at(-1)?.body).toEqual({ context_uri: 'spotify:playlist:playlist-ok' });
+      expect(await page.isVisible('#detail-section')).toBe(false);
+
+      // Clicking the playlist cover opens playlist detail.
+      await searchPlaylistCard.locator('.card-art').click();
+      await page.waitForSelector('#detail-content .list-row');
+      expect(await page.textContent('#detail-title')).toBe('My Evening Queue');
+      expect(await page.textContent('#detail-content')).not.toContain('Video Episode Hidden');
+
+      // Back -> clicking the playlist title also opens detail.
+      await page.click('#detail-back-btn');
+      await page.waitForSelector('#search-section:not([hidden])');
+      await searchPlaylistCard.locator('.card-title').click();
+      await page.waitForSelector('#detail-content .list-row');
+      expect(await page.textContent('#detail-title')).toBe('My Evening Queue');
+
+      // Back -> keyboard Enter on the card open trigger opens playlist detail.
+      await page.click('#detail-back-btn');
+      await searchPlaylistCard.locator('.card-open-trigger').focus();
+      await page.keyboard.press('Enter');
+      await page.waitForSelector('#detail-content .list-row');
+      expect(await page.textContent('#detail-title')).toBe('My Evening Queue');
+
+      // Back -> Album card in Search: Play stays on search, cover click opens album detail.
+      await page.click('#detail-back-btn');
+      await searchAlbumCard.getByRole('button', { name: 'Play', exact: true }).click();
+      await waitForCondition(() => fake.playRequests.length >= 2);
+      expect(fake.playRequests.at(-1)?.body).toEqual({ context_uri: 'spotify:album:album-1' });
+      expect(await page.isVisible('#detail-section')).toBe(false);
+
+      await searchAlbumCard.locator('.card-art').click();
+      await page.waitForSelector('#detail-content .list-row');
+      expect(await page.textContent('#detail-title')).toBe('Test Patterns');
+
+      // 2. Library view: Playlists (cover click, Space key, Play isolation).
+      await page.click('#tab-library');
+      await page.click('.subtab[data-lib="playlists"]');
+      const libPlaylistCard = page.locator('#library-results .card', { hasText: 'My Evening Queue' });
+      await libPlaylistCard.waitFor();
+
+      await libPlaylistCard.getByRole('button', { name: 'Play', exact: true }).click();
+      await waitForCondition(() => fake.playRequests.length >= 3);
+      expect(await page.isVisible('#detail-section')).toBe(false);
+
+      await libPlaylistCard.locator('.card-art').click();
+      await page.waitForSelector('#detail-content .list-row');
+      expect(await page.textContent('#detail-title')).toBe('My Evening Queue');
+
+      await page.click('#detail-back-btn');
+      await libPlaylistCard.locator('.card-open-trigger').focus();
+      await page.keyboard.press('Space');
+      await page.waitForSelector('#detail-content .list-row');
+      expect(await page.textContent('#detail-title')).toBe('My Evening Queue');
+
+      // 3. Library view: Albums (cover click, Enter key, Play isolation).
+      await page.click('#detail-back-btn');
+      await page.click('.subtab[data-lib="albums"]');
+      const libAlbumCard = page.locator('#library-results .card', { hasText: 'Test Patterns' });
+      await libAlbumCard.waitFor();
+
+      await libAlbumCard.getByRole('button', { name: 'Play', exact: true }).click();
+      await waitForCondition(() => fake.playRequests.length >= 4);
+      expect(await page.isVisible('#detail-section')).toBe(false);
+
+      await libAlbumCard.locator('.card-art').click();
+      await page.waitForSelector('#detail-content .list-row');
+      expect(await page.textContent('#detail-title')).toBe('Test Patterns');
+
+      await page.click('#detail-back-btn');
+      await libAlbumCard.locator('.card-open-trigger').focus();
+      await page.keyboard.press('Enter');
+      await page.waitForSelector('#detail-content .list-row');
+      expect(await page.textContent('#detail-title')).toBe('Test Patterns');
+    } finally {
+      await context.close();
+    }
+  });
 });
