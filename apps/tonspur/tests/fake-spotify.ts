@@ -168,9 +168,15 @@ const FAKE_SDK_SCRIPT = `(() => {
 `;
 
 const ART_SVG =
-  '<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64">' +
-  '<rect width="64" height="64" fill="#1db954"/>' +
-  '<circle cx="32" cy="32" r="18" fill="#121212"/>' +
+  '<svg xmlns="http://www.w3.org/2000/svg" width="640" height="640" viewBox="0 0 640 640">' +
+  '<defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1">' +
+  '<stop offset="0%" stop-color="#1db954"/><stop offset="55%" stop-color="#0f3d28"/><stop offset="100%" stop-color="#121212"/>' +
+  '</linearGradient></defs>' +
+  '<rect width="640" height="640" fill="url(#g)"/>' +
+  '<circle cx="320" cy="320" r="190" fill="#121212" fill-opacity="0.82"/>' +
+  '<circle cx="320" cy="320" r="130" fill="none" stroke="#1db954" stroke-width="6" stroke-opacity="0.5"/>' +
+  '<circle cx="320" cy="320" r="46" fill="#1db954"/>' +
+  '<circle cx="320" cy="320" r="14" fill="#121212"/>' +
   '</svg>';
 
 export async function startFakeSpotify(): Promise<FakeSpotifyServer> {
@@ -191,7 +197,11 @@ export async function startFakeSpotify(): Promise<FakeSpotifyServer> {
   let baseUrl = '';
 
   function fixtures() {
-    const img = (name: string) => [{ url: `${baseUrl}/art/${name}.svg`, width: 300, height: 300 }];
+    const img = (name: string) => [
+      { url: `${baseUrl}/art/${name}-640.svg`, width: 640, height: 640 },
+      { url: `${baseUrl}/art/${name}-300.svg`, width: 300, height: 300 },
+      { url: `${baseUrl}/art/${name}-64.svg`, width: 64, height: 64 },
+    ];
 
     const audioShow = {
       id: 'show-audio-1',

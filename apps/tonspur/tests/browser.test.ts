@@ -244,7 +244,7 @@ describe('tonspur browser contract tests', () => {
     }
   });
 
-  it('excludes video and mixed shows from search results, enforces limit <= 10, and renders no video/iframe', async (ctx) => {
+  it('searches music only (no podcasts in search or library UI), enforces limit <= 10, and renders no video/iframe', async (ctx) => {
     if (!browser) {
       ctx.skip();
       return;
@@ -254,17 +254,30 @@ describe('tonspur browser contract tests', () => {
     const page = await context.newPage();
     try {
       await signIn(page);
+
+      // Search placeholder and library subtabs do not surface podcasts.
+      const placeholder = (await page.getAttribute('#search-input', 'placeholder')) || '';
+      expect(placeholder.toLowerCase()).not.toContain('podcast');
+      const subtabKeys = await page.locator('.subtab').evaluateAll((els) =>
+        els.map((el) => (el as HTMLElement).dataset.lib),
+      );
+      expect(subtabKeys).toEqual(['tracks', 'albums', 'playlists']);
+
       await page.fill('#search-input', 'show');
       await page.click('#search-btn');
       await page.waitForSelector('#search-results .result-group');
 
       const resultsText = (await page.textContent('#search-results')) || '';
-      expect(resultsText).toContain('Quiet Frequencies');
       expect(resultsText).toContain('Midnight Signal');
+      expect(resultsText).toContain('Test Patterns');
+      expect(resultsText).toContain('My Evening Queue');
+      expect(resultsText).not.toContain('Audio Podcasts');
+      expect(resultsText).not.toContain('Quiet Frequencies');
       expect(resultsText).not.toContain('Studio Cameras Live');
       expect(resultsText).not.toContain('Hybrid Talk Show');
 
       expect(fake.searchRequests).toHaveLength(1);
+      expect(fake.searchRequests[0].type).toBe('track,album,playlist');
       expect(fake.searchRequests[0].limit).toBeLessThanOrEqual(10);
 
       // Cover art present; no <video> and no non-SDK <iframe>.
@@ -279,7 +292,7 @@ describe('tonspur browser contract tests', () => {
     }
   });
 
-  it('plays an audio podcast episode via PUT /v1/me/player/play on the SDK device', async (ctx) => {
+  it('plays a music track via PUT /v1/me/player/play and filters video episodes out of playlists fail-closed', async (ctx) => {
     if (!browser) {
       ctx.skip();
       return;
@@ -289,24 +302,32 @@ describe('tonspur browser contract tests', () => {
     const page = await context.newPage();
     try {
       await signIn(page);
-      await page.fill('#search-input', 'Quiet');
+      await page.fill('#search-input', 'Midnight');
       await page.click('#search-btn');
-      await page.waitForSelector('#search-results .card');
-
-      // Open the audio show "Quiet Frequencies"
-      const showCard = page.locator('#search-results .card', { hasText: 'Quiet Frequencies' });
-      await showCard.getByRole('button', { name: 'Open' }).click();
-
-      const episodeRow = page.locator('#detail-content .list-row', { hasText: 'Episode 1: Tape Hiss' });
-      await episodeRow.waitFor();
-      await episodeRow.getByRole('button', { name: 'Play' }).click();
+      const trackRow = page.locator('#search-results .list-row', { hasText: 'Midnight Signal' });
+      await trackRow.waitFor();
+      await trackRow.getByRole('button', { name: 'Play' }).click();
 
       await waitForCondition(() => fake.playRequests.length >= 1);
       expect(fake.playRequests).toHaveLength(1);
       expect(fake.playRequests[0]).toMatchObject({
         deviceId: 'fake-device-1',
-        body: { uris: ['spotify:episode:ep-audio-1'] },
+        body: { uris: ['spotify:track:track-1'] },
       });
+
+      // Opening a playlist that contains tracks, an audio episode, and a video episode must
+      // exclude the video episode fail-closed while keeping audio items playable.
+      await page.click('#tab-library');
+      await page.click('.subtab[data-lib="playlists"]');
+      const okCard = page.locator('#library-results .card', { hasText: 'My Evening Queue' });
+      await okCard.waitFor();
+      await okCard.getByRole('button', { name: 'Open' }).click();
+      await page.waitForSelector('#detail-content .list-row');
+
+      const detailText = (await page.textContent('#detail-content')) || '';
+      expect(detailText).toContain('Midnight Signal');
+      expect(detailText).toContain('Episode 1: Tape Hiss');
+      expect(detailText).not.toContain('Video Episode Hidden');
     } finally {
       await context.close();
     }
@@ -520,6 +541,152 @@ describe('tonspur browser contract tests', () => {
       await page.waitForFunction(() => document.querySelector('#detail-title')?.textContent === 'Test Patterns');
       // Never a link out to Spotify's own player.
       expect(await page.locator('a[href*="open.spotify.com"]').count()).toBe(0);
+    } finally {
+      await context.close();
+    }
+  });
+
+  it('opens fullscreen Now Playing from the player bar, mirrors live state, selects largest cover, and closes via button, Escape, Back, and album link', async (ctx) => {
+    if (!browser) {
+      ctx.skip();
+      return;
+    }
+
+    const context = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+    const page = await context.newPage();
+    try {
+      await signIn(page);
+
+      // Emit a track with unsorted album.images so we verify largestImageUrl picks 640x640.
+      const emitTrack = (opts: {
+        name: string;
+        artist: string;
+        paused: boolean;
+        position: number;
+        duration: number;
+        images: Array<{ url: string; width: number; height: number }>;
+      }) =>
+        page.evaluate((o) => {
+          (window as any).__fakeSpotifyPlayer.emit('player_state_changed', {
+            paused: o.paused,
+            position: o.position,
+            duration: o.duration,
+            track_window: {
+              current_track: {
+                id: 'track-1',
+                uri: 'spotify:track:track-1',
+                type: 'track',
+                media_type: 'audio',
+                name: o.name,
+                artists: [{ name: o.artist }],
+                album: { name: 'Test Patterns', uri: 'spotify:album:album-1', images: o.images },
+              },
+            },
+          });
+        }, opts);
+
+      await emitTrack({
+        name: 'Midnight Signal',
+        artist: 'The Oscillators',
+        paused: false,
+        position: 45_000,
+        duration: 215_000,
+        images: [
+          { url: `${fake.baseUrl}/art/album-1-64.svg`, width: 64, height: 64 },
+          { url: `${fake.baseUrl}/art/album-1-640.svg`, width: 640, height: 640 },
+          { url: `${fake.baseUrl}/art/album-1-300.svg`, width: 300, height: 300 },
+        ],
+      });
+
+      // Clicking controls, slider, or album link in the mini-player must NOT open the fullscreen dialog.
+      await page.click('#play-pause-btn');
+      await page.click('#prev-btn');
+      await page.click('#next-btn');
+      await page.click('#seek-slider');
+      await page.click('#now-album');
+      expect(await page.isVisible('#now-playing-dialog')).toBe(false);
+
+      // Clicking the cover/title area opens the fullscreen Now Playing dialog.
+      await page.click('#now-playing-trigger');
+      const dialog = page.locator('#now-playing-dialog');
+      await dialog.waitFor({ state: 'visible' });
+
+      // Accessibility attributes, focus management, and background scroll lock.
+      expect(await dialog.getAttribute('role')).toBe('dialog');
+      expect(await dialog.getAttribute('aria-modal')).toBe('true');
+      expect(await page.evaluate(() => document.activeElement?.id)).toBe('np-close-btn');
+      expect(await page.evaluate(() => getComputedStyle(document.body).overflow)).toBe('hidden');
+
+      // Largest image selected; no video or canvas rendered.
+      expect(await page.getAttribute('#np-art', 'src')).toBe(`${fake.baseUrl}/art/album-1-640.svg`);
+      expect(await page.locator('#now-playing-dialog video, #now-playing-dialog canvas').count()).toBe(0);
+      expect(await page.textContent('#np-title')).toBe('Midnight Signal');
+      expect(await page.textContent('#np-subtitle')).toBe('The Oscillators');
+      expect(await page.textContent('#np-album')).toBe('Test Patterns');
+      expect(await page.textContent('#np-time-pos')).toBe('0:45');
+      expect(await page.textContent('#np-time-dur')).toBe('3:35');
+      expect(await page.getAttribute('#np-play-pause-btn', 'aria-label')).toBe('Pause');
+
+      // Desktop cover art is square and capped around 420px.
+      const artBox = await page.locator('#np-art').boundingBox();
+      expect(artBox).toBeTruthy();
+      expect(Math.abs(artBox!.width - artBox!.height)).toBeLessThanOrEqual(2);
+      expect(artBox!.width).toBeLessThanOrEqual(422);
+
+      // Live updates from the player state mirror directly into the open view.
+      await emitTrack({
+        name: 'Dawn Carrier',
+        artist: 'Signal Path',
+        paused: true,
+        position: 92_000,
+        duration: 180_000,
+        images: [{ url: `${fake.baseUrl}/art/album-2-640.svg`, width: 640, height: 640 }],
+      });
+      expect(await page.textContent('#np-title')).toBe('Dawn Carrier');
+      expect(await page.textContent('#np-subtitle')).toBe('Signal Path');
+      expect(await page.textContent('#np-time-pos')).toBe('1:32');
+      expect(await page.textContent('#np-time-dur')).toBe('3:00');
+      expect(await page.getAttribute('#np-play-pause-btn', 'aria-label')).toBe('Play');
+
+      // Controls inside the dialog drive the same SDK player.
+      await page.click('#np-play-pause-btn');
+      await page.click('#np-prev-btn');
+      await page.click('#np-next-btn');
+      const sdkLog = await page.evaluate(() => (window as any).__fakeSpotifySdkLog);
+      expect(sdkLog.toggles).toBe(2);
+      expect(sdkLog.previouses).toBe(2);
+      expect(sdkLog.nexts).toBe(2);
+
+      // 1. Close via Chevron-Down button restores focus & unlocks scroll.
+      await page.click('#np-close-btn');
+      await dialog.waitFor({ state: 'hidden' });
+      expect(await page.evaluate(() => document.activeElement?.id)).toBe('now-playing-trigger');
+      expect(await page.evaluate(() => getComputedStyle(document.body).overflow)).not.toBe('hidden');
+
+      // 2. Re-open by clicking the cover art, then close via Escape.
+      await page.click('#now-art');
+      await dialog.waitFor({ state: 'visible' });
+      await page.keyboard.press('Escape');
+      await dialog.waitFor({ state: 'hidden' });
+      expect(await page.evaluate(() => document.activeElement?.id)).toBe('now-playing-trigger');
+
+      // 3. Re-open, then close via browser Back (history state).
+      await page.click('#now-playing-trigger');
+      await dialog.waitFor({ state: 'visible' });
+      await page.goBack();
+      await dialog.waitFor({ state: 'hidden' });
+      expect(await page.evaluate(() => document.activeElement?.id)).toBe('now-playing-trigger');
+
+      // 4. Re-open, click Album link -> closes fullscreen view and opens the album detail.
+      await page.evaluate(() => {
+        (document.querySelector('#detail-title') as HTMLElement).textContent = '';
+      });
+      await page.click('#now-playing-trigger');
+      await dialog.waitFor({ state: 'visible' });
+      await page.click('#np-album');
+      await dialog.waitFor({ state: 'hidden' });
+      await page.waitForFunction(() => document.querySelector('#detail-title')?.textContent === 'Test Patterns');
+      expect(await page.isVisible('#detail-section')).toBe(true);
     } finally {
       await context.close();
     }

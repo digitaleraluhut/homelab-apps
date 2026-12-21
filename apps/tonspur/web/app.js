@@ -1,12 +1,7 @@
 // Tonspur browser application entrypoint.
 // Plain ES modules, no bundler, no third-party runtime dependencies.
 
-import {
-  filterAudioEpisodes,
-  filterAudioShows,
-  filterPlaylistItems,
-  isAudioOnlyShow,
-} from './filter.js';
+import { filterPlaylistItems } from './filter.js';
 import {
   AuthError,
   clearSession,
@@ -23,11 +18,7 @@ import {
   getPlaylist,
   getPlaylistItems,
   getSavedAlbums,
-  getSavedEpisodes,
-  getSavedShows,
   getSavedTracks,
-  getShow,
-  getShowEpisodes,
   getUserPlaylists,
   searchCatalog,
   startPlayback,
@@ -56,6 +47,8 @@ const els = {
   detailContent: document.getElementById('detail-content'),
   detailBackBtn: document.getElementById('detail-back-btn'),
   playerBar: document.getElementById('player-bar'),
+  nowPlaying: document.getElementById('now-playing'),
+  nowPlayingTrigger: document.getElementById('now-playing-trigger'),
   nowArt: document.getElementById('now-art'),
   nowTitle: document.getElementById('now-title'),
   nowSubtitle: document.getElementById('now-subtitle'),
@@ -68,6 +61,20 @@ const els = {
   timeDur: document.getElementById('time-dur'),
   deviceStatus: document.getElementById('device-status'),
   playerExtra: document.querySelector('.player-extra'),
+  nowPlayingDialog: document.getElementById('now-playing-dialog'),
+  npBackdropImg: document.getElementById('np-backdrop-img'),
+  npCloseBtn: document.getElementById('np-close-btn'),
+  npArt: document.getElementById('np-art'),
+  npArtPlaceholder: document.getElementById('np-art-placeholder'),
+  npTitle: document.getElementById('np-title'),
+  npSubtitle: document.getElementById('np-subtitle'),
+  npAlbum: document.getElementById('np-album'),
+  npSeekSlider: document.getElementById('np-seek-slider'),
+  npTimePos: document.getElementById('np-time-pos'),
+  npTimeDur: document.getElementById('np-time-dur'),
+  npPrevBtn: document.getElementById('np-prev-btn'),
+  npPlayPauseBtn: document.getElementById('np-play-pause-btn'),
+  npNextBtn: document.getElementById('np-next-btn'),
 };
 
 let config = null;
@@ -75,6 +82,9 @@ let playerCtrl = null;
 let activeTab = 'search';
 let activeLibraryTab = 'tracks';
 let currentDurationMs = 0;
+let isNowPlayingOpen = false;
+let nowPlayingHistoryPushed = false;
+let previousFocusEl = null;
 
 function showNotice(message, kind = 'error', testId = '') {
   const existing = testId ? els.notices.querySelector(`[data-testid="${testId}"]`) : null;
@@ -113,6 +123,23 @@ function formatMs(ms) {
 function firstImageUrl(images) {
   if (!Array.isArray(images) || images.length === 0) return '';
   return images[0]?.url || '';
+}
+
+function largestImageUrl(images) {
+  if (!Array.isArray(images) || images.length === 0) return '';
+  let best = null;
+  let bestScore = -1;
+  for (const img of images) {
+    if (!img?.url) continue;
+    const width = Number(img.width) || 0;
+    const height = Number(img.height) || 0;
+    const score = width && height ? width * height : Math.max(width, height);
+    if (score > bestScore) {
+      bestScore = score;
+      best = img.url;
+    }
+  }
+  return best || firstImageUrl(images);
 }
 
 function createArtImg(url, alt, className) {
@@ -170,8 +197,66 @@ function albumLink(album) {
 }
 
 function setPlayPause(paused) {
-  els.playPauseBtn.dataset.state = paused ? 'paused' : 'playing';
-  els.playPauseBtn.setAttribute('aria-label', paused ? 'Play' : 'Pause');
+  const state = paused ? 'paused' : 'playing';
+  const label = paused ? 'Play' : 'Pause';
+  for (const btn of [els.playPauseBtn, els.npPlayPauseBtn]) {
+    if (!btn) continue;
+    btn.dataset.state = state;
+    btn.setAttribute('aria-label', label);
+  }
+}
+
+function openNowPlayingView() {
+  if (isNowPlayingOpen || els.playerBar.hidden) return;
+  const active = document.activeElement;
+  previousFocusEl =
+    active instanceof HTMLElement && active !== document.body ? active : els.nowPlayingTrigger;
+  isNowPlayingOpen = true;
+  els.nowPlayingDialog.hidden = false;
+  els.nowPlayingTrigger.setAttribute('aria-expanded', 'true');
+  document.body.classList.add('modal-open');
+  nowPlayingHistoryPushed = true;
+  window.history.pushState({ ...(window.history.state || {}), tonspurNowPlaying: true }, '');
+  els.npCloseBtn.focus();
+}
+
+function closeNowPlayingView({ fromPopstate = false, restoreFocus = true } = {}) {
+  if (!isNowPlayingOpen) return;
+  isNowPlayingOpen = false;
+  els.nowPlayingDialog.hidden = true;
+  els.nowPlayingTrigger.setAttribute('aria-expanded', 'false');
+  document.body.classList.remove('modal-open');
+
+  if (nowPlayingHistoryPushed && !fromPopstate) {
+    nowPlayingHistoryPushed = false;
+    window.history.back();
+  } else if (fromPopstate) {
+    nowPlayingHistoryPushed = false;
+  }
+
+  const target = previousFocusEl;
+  previousFocusEl = null;
+  if (restoreFocus) {
+    const focusTarget = target && target.isConnected ? target : els.nowPlayingTrigger;
+    focusTarget?.focus();
+  }
+}
+
+function trapDialogFocus(e) {
+  if (!isNowPlayingOpen || e.key !== 'Tab') return;
+  const focusables = [...els.nowPlayingDialog.querySelectorAll('button, input, [tabindex]')].filter(
+    (el) => !el.hidden && !el.disabled && el.offsetParent !== null,
+  );
+  if (focusables.length === 0) return;
+  const first = focusables[0];
+  const last = focusables[focusables.length - 1];
+  if (e.shiftKey && document.activeElement === first) {
+    e.preventDefault();
+    last.focus();
+  } else if (!e.shiftKey && document.activeElement === last) {
+    e.preventDefault();
+    first.focus();
+  }
 }
 
 function setDeviceStatus(message, isError = false) {
@@ -367,7 +452,7 @@ async function openPlaylistDetail(playlist) {
     if (tracks.length === 0 && episodes.length === 0) {
       const empty = document.createElement('p');
       empty.className = 'empty-hint';
-      empty.textContent = 'No playable music tracks or audio-only podcast episodes in this playlist.';
+      empty.textContent = 'No playable audio tracks found in this playlist.';
       els.detailContent.appendChild(empty);
       return;
     }
@@ -388,33 +473,6 @@ async function openPlaylistDetail(playlist) {
       els.detailContent.appendChild(msg);
       return;
     }
-    handleError(err);
-  }
-}
-
-async function openShowDetail(show) {
-  openDetailView(show.name);
-  try {
-    const verifiedShow = await getShow(config, show.id);
-    if (!isAudioOnlyShow(verifiedShow)) {
-      const blocked = document.createElement('div');
-      blocked.className = 'notice';
-      blocked.setAttribute('role', 'alert');
-      blocked.textContent = 'This podcast is not marked as audio-only and is blocked in Tonspur.';
-      els.detailContent.appendChild(blocked);
-      return;
-    }
-    const episodesData = await getShowEpisodes(config, show.id);
-    const episodes = filterAudioEpisodes(episodesData?.items || [], verifiedShow);
-    if (episodes.length === 0) {
-      const empty = document.createElement('p');
-      empty.className = 'empty-hint';
-      empty.textContent = 'No episodes available for this audio podcast.';
-      els.detailContent.appendChild(empty);
-      return;
-    }
-    els.detailContent.appendChild(renderEpisodeList(episodes));
-  } catch (err) {
     handleError(err);
   }
 }
@@ -441,7 +499,6 @@ async function runSearch(query) {
     const tracks = data?.tracks?.items || [];
     const albums = data?.albums?.items || [];
     const playlists = (data?.playlists?.items || []).filter(Boolean);
-    const audioShows = filterAudioShows(data?.shows?.items || []);
 
     if (tracks.length > 0) {
       appendResultGroup(els.searchResults, 'Tracks', renderTrackList(tracks));
@@ -468,21 +525,11 @@ async function runSearch(query) {
         }),
       );
     }
-    if (audioShows.length > 0) {
-      appendResultGroup(
-        els.searchResults,
-        'Audio Podcasts',
-        renderCardGrid(audioShows, {
-          getSubtitle: (s) => s.publisher || 'Audio podcast',
-          onOpen: openShowDetail,
-        }),
-      );
-    }
 
     if (els.searchResults.childElementCount === 0) {
       const empty = document.createElement('p');
       empty.className = 'empty-hint';
-      empty.textContent = 'No matching music or audio-only podcasts found.';
+      empty.textContent = 'No matching music found.';
       els.searchResults.appendChild(empty);
     }
   } catch (err) {
@@ -534,27 +581,6 @@ async function loadLibrary(section) {
           onPlay: (p) => playPayload({ context_uri: p.uri }),
         }),
       );
-    } else if (section === 'shows') {
-      const data = await getSavedShows(config);
-      const shows = filterAudioShows((data?.items || []).map((i) => i.show).filter(Boolean));
-      if (shows.length === 0) {
-        els.libraryResults.textContent = 'No audio-only podcasts saved in your library.';
-        return;
-      }
-      els.libraryResults.appendChild(
-        renderCardGrid(shows, {
-          getSubtitle: (s) => s.publisher || 'Audio podcast',
-          onOpen: openShowDetail,
-        }),
-      );
-    } else if (section === 'episodes') {
-      const data = await getSavedEpisodes(config);
-      const episodes = filterAudioEpisodes((data?.items || []).map((i) => i.episode).filter(Boolean));
-      if (episodes.length === 0) {
-        els.libraryResults.textContent = 'No audio-only podcast episodes saved in your library.';
-        return;
-      }
-      els.libraryResults.appendChild(renderEpisodeList(episodes));
     }
   } catch (err) {
     handleError(err);
@@ -565,10 +591,16 @@ function updateNowPlaying(state) {
   if (!state || state.blocked) {
     setPlayPause(true);
     els.nowAlbum.hidden = true;
+    els.npAlbum.hidden = true;
     if (state?.blocked) {
       els.nowTitle.textContent = 'Playback blocked';
       els.nowSubtitle.textContent = 'Video content is not permitted';
       els.nowArt.hidden = true;
+      els.npTitle.textContent = 'Playback blocked';
+      els.npSubtitle.textContent = 'Video content is not permitted';
+      els.npArt.hidden = true;
+      els.npArtPlaceholder.hidden = false;
+      els.npBackdropImg.hidden = true;
     }
     return;
   }
@@ -576,40 +608,79 @@ function updateNowPlaying(state) {
   const track = state.track_window?.current_track;
   if (!track) return;
 
-  els.nowTitle.textContent = track.name || 'Unknown';
+  const titleText = track.name || 'Unknown';
   const artists = (track.artists || []).map((a) => a.name).join(', ');
-  els.nowSubtitle.textContent = artists || track.album?.name || '';
+  const subtitleText = artists || track.album?.name || '';
+
+  els.nowTitle.textContent = titleText;
+  els.nowSubtitle.textContent = subtitleText;
+  els.npTitle.textContent = titleText;
+  els.npSubtitle.textContent = subtitleText;
+
   // Album of the current track, opened in the app; the SDK gives its uri (spotify:album:<id>).
   const albumId = track.album?.uri?.startsWith('spotify:album:') ? track.album.uri.slice(14) : '';
   if (albumId && track.album?.name) {
+    const albumRef = { id: albumId, name: track.album.name, uri: track.album.uri };
     els.nowAlbum.textContent = track.album.name;
-    els.nowAlbum.onclick = () => openAlbumDetail({ id: albumId, name: track.album.name, uri: track.album.uri });
+    els.nowAlbum.onclick = () => openAlbumDetail(albumRef);
     els.nowAlbum.hidden = false;
+
+    els.npAlbum.textContent = track.album.name;
+    els.npAlbum.onclick = () => {
+      closeNowPlayingView({ restoreFocus: false });
+      openAlbumDetail(albumRef);
+    };
+    els.npAlbum.hidden = false;
   } else {
     els.nowAlbum.hidden = true;
+    els.npAlbum.hidden = true;
   }
 
-  const artUrl = firstImageUrl(track.album?.images);
-  if (artUrl) {
-    els.nowArt.src = artUrl;
-    els.nowArt.alt = track.album?.name || track.name || '';
+  const artAlt = track.album?.name || track.name || '';
+  const miniArtUrl = firstImageUrl(track.album?.images);
+  if (miniArtUrl) {
+    els.nowArt.src = miniArtUrl;
+    els.nowArt.alt = artAlt;
     els.nowArt.hidden = false;
   } else {
     els.nowArt.hidden = true;
   }
 
-  const itemType = track.type === 'episode' ? 'episode' : 'track';
+  const largeArtUrl = largestImageUrl(track.album?.images);
+  if (largeArtUrl) {
+    els.npArt.src = largeArtUrl;
+    els.npArt.alt = artAlt;
+    els.npArt.hidden = false;
+    els.npArtPlaceholder.hidden = true;
+    els.npBackdropImg.src = largeArtUrl;
+    els.npBackdropImg.hidden = false;
+  } else {
+    els.npArt.hidden = true;
+    els.npArtPlaceholder.hidden = false;
+    els.npBackdropImg.hidden = true;
+  }
 
   setPlayPause(state.paused);
   currentDurationMs = Number(state.duration || track.duration_ms || 0);
   const positionMs = Number(state.position || 0);
-  els.timePos.textContent = formatMs(positionMs);
-  els.timeDur.textContent = formatMs(currentDurationMs);
-  els.seekSlider.max = String(currentDurationMs || 100);
-  els.seekSlider.value = String(Math.min(positionMs, currentDurationMs || 100));
+  const posFormatted = formatMs(positionMs);
+  const durFormatted = formatMs(currentDurationMs);
+  const sliderMax = String(currentDurationMs || 100);
+  const sliderVal = String(Math.min(positionMs, currentDurationMs || 100));
+
+  els.timePos.textContent = posFormatted;
+  els.timeDur.textContent = durFormatted;
+  els.seekSlider.max = sliderMax;
+  els.seekSlider.value = sliderVal;
+
+  els.npTimePos.textContent = posFormatted;
+  els.npTimeDur.textContent = durFormatted;
+  els.npSeekSlider.max = sliderMax;
+  els.npSeekSlider.value = sliderVal;
 }
 
 function showSignedOut() {
+  closeNowPlayingView({ restoreFocus: false });
   if (playerCtrl) {
     playerCtrl.disconnect();
     playerCtrl = null;
@@ -710,11 +781,80 @@ function bindEvents() {
     if (q) runSearch(q);
   });
 
+  els.nowPlaying.addEventListener('click', (e) => {
+    if (e.target.closest('#now-album')) return;
+    openNowPlayingView();
+  });
+
+  els.npCloseBtn.addEventListener('click', () => closeNowPlayingView());
+
+  document.addEventListener('keydown', (e) => {
+    if (!isNowPlayingOpen) return;
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      closeNowPlayingView();
+      return;
+    }
+    trapDialogFocus(e);
+  });
+
+  window.addEventListener('popstate', () => {
+    if (isNowPlayingOpen && !window.history.state?.tonspurNowPlaying) {
+      closeNowPlayingView({ fromPopstate: true });
+    }
+  });
+
+  // Optional swipe-down gesture on touchscreens to dismiss the fullscreen view.
+  let swipeStartY = null;
+  let swipeStartX = null;
+  els.nowPlayingDialog.addEventListener(
+    'touchstart',
+    (e) => {
+      if (e.touches.length !== 1 || e.target.closest('input[type="range"]')) {
+        swipeStartY = null;
+        return;
+      }
+      if (els.nowPlayingDialog.scrollTop > 0) {
+        swipeStartY = null;
+        return;
+      }
+      swipeStartY = e.touches[0].clientY;
+      swipeStartX = e.touches[0].clientX;
+    },
+    { passive: true },
+  );
+  els.nowPlayingDialog.addEventListener(
+    'touchend',
+    (e) => {
+      if (swipeStartY === null || e.changedTouches.length !== 1) return;
+      const dy = e.changedTouches[0].clientY - swipeStartY;
+      const dx = Math.abs(e.changedTouches[0].clientX - swipeStartX);
+      swipeStartY = null;
+      swipeStartX = null;
+      if (dy >= 70 && dy > dx * 1.5) {
+        closeNowPlayingView();
+      }
+    },
+    { passive: true },
+  );
+
   els.playPauseBtn.addEventListener('click', () => playerCtrl?.togglePlay());
   els.prevBtn.addEventListener('click', () => playerCtrl?.previousTrack());
   els.nextBtn.addEventListener('click', () => playerCtrl?.nextTrack());
   els.seekSlider.addEventListener('change', () => {
     playerCtrl?.seek(Number(els.seekSlider.value));
+  });
+
+  els.npPlayPauseBtn.addEventListener('click', () => playerCtrl?.togglePlay());
+  els.npPrevBtn.addEventListener('click', () => playerCtrl?.previousTrack());
+  els.npNextBtn.addEventListener('click', () => playerCtrl?.nextTrack());
+  els.npSeekSlider.addEventListener('input', () => {
+    const pos = formatMs(Number(els.npSeekSlider.value));
+    els.npTimePos.textContent = pos;
+    els.timePos.textContent = pos;
+  });
+  els.npSeekSlider.addEventListener('change', () => {
+    playerCtrl?.seek(Number(els.npSeekSlider.value));
   });
 }
 

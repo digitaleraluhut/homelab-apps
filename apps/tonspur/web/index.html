@@ -27,9 +27,8 @@
       <section class="auth-panel" id="auth-view">
         <h1>Audio-only listening</h1>
         <p>
-          Sign in with your Spotify Premium account to search, browse, and play music and
-          audio-only podcasts directly in your browser. Video content is never displayed and is
-          blocked from playback.
+          Sign in with your Spotify Premium account to search, browse, and play music directly in
+          your browser. Video content is never displayed and is blocked from playback.
         </p>
         <button type="button" class="btn btn-primary" id="login-btn">Sign in with Spotify</button>
         <p class="auth-hint">
@@ -50,7 +49,7 @@
             <input
               id="search-input"
               type="search"
-              placeholder="Search music & podcasts..."
+              placeholder="Search music..."
               autocomplete="off"
               required
             />
@@ -60,7 +59,7 @@
 
         <section id="search-section">
           <p class="empty-hint" id="search-hint">
-            Search for music or audio podcasts. Only audio-only podcasts are shown.
+            Search for tracks, albums, or playlists.
           </p>
           <div id="search-results"></div>
         </section>
@@ -70,8 +69,6 @@
             <button type="button" class="subtab active" data-lib="tracks">Liked Songs</button>
             <button type="button" class="subtab" data-lib="albums">Albums</button>
             <button type="button" class="subtab" data-lib="playlists">Playlists</button>
-            <button type="button" class="subtab" data-lib="shows">Audio Podcasts</button>
-            <button type="button" class="subtab" data-lib="episodes">Saved Episodes</button>
           </div>
           <div id="library-results"></div>
         </section>
@@ -87,11 +84,20 @@
     </main>
 
     <footer class="player-bar" id="player-bar" hidden>
-      <div class="now-playing">
+      <div class="now-playing" id="now-playing">
         <img class="now-art" id="now-art" alt="" hidden />
         <div class="now-meta">
-          <div class="now-title" id="now-title">Nothing playing</div>
-          <div class="now-subtitle" id="now-subtitle"></div>
+          <button
+            type="button"
+            class="now-playing-trigger"
+            id="now-playing-trigger"
+            aria-label="Open Now Playing"
+            aria-haspopup="dialog"
+            aria-expanded="false"
+          >
+            <span class="now-title" id="now-title">Nothing playing</span>
+            <span class="now-subtitle" id="now-subtitle"></span>
+          </button>
           <button type="button" class="link-btn now-album" id="now-album" hidden></button>
         </div>
       </div>
@@ -113,6 +119,76 @@
         <span class="device-status" id="device-status">Connecting player...</span>
       </div>
     </footer>
+
+    <section
+      class="now-playing-dialog"
+      id="now-playing-dialog"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="np-dialog-title"
+      hidden
+    >
+      <div class="np-backdrop" aria-hidden="true">
+        <img class="np-backdrop-img" id="np-backdrop-img" alt="" hidden />
+        <div class="np-backdrop-scrim"></div>
+      </div>
+
+      <div class="np-content">
+        <header class="np-topbar">
+          <button type="button" class="np-close-btn" id="np-close-btn" aria-label="Close Now Playing">
+            <svg class="np-chevron-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+              <path fill="currentColor" d="M6.7 8.7a1 1 0 0 1 1.4 0L12 12.58l3.9-3.88a1 1 0 1 1 1.4 1.42l-4.6 4.58a1 1 0 0 1-1.4 0L6.7 10.12a1 1 0 0 1 0-1.42z"/>
+            </svg>
+          </button>
+          <span class="np-header-title" id="np-dialog-title">Now Playing</span>
+          <span aria-hidden="true"></span>
+        </header>
+
+        <div class="np-art-wrap">
+          <img class="np-art" id="np-art" alt="" hidden />
+          <svg class="np-art-placeholder" id="np-art-placeholder" viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+            <path fill="currentColor" d="M12 3v10.55c-.59-.34-1.27-.55-2-.55-2.21 0-4 1.79-4 4s1.79 4 4 4 4-1.79 4-4V7h4V3h-6z"/>
+          </svg>
+        </div>
+
+        <div class="np-bottom">
+          <div class="np-meta">
+            <div class="np-title" id="np-title">Nothing playing</div>
+            <div class="np-subtitle" id="np-subtitle"></div>
+            <button type="button" class="link-btn np-album" id="np-album" hidden></button>
+          </div>
+
+          <div class="np-progress">
+            <input
+              id="np-seek-slider"
+              class="np-seek-slider"
+              type="range"
+              min="0"
+              max="100"
+              value="0"
+              aria-label="Playback position"
+            />
+            <div class="np-times">
+              <span id="np-time-pos">0:00</span>
+              <span id="np-time-dur">0:00</span>
+            </div>
+          </div>
+
+          <div class="np-transport">
+            <button type="button" class="np-ctrl-btn" id="np-prev-btn" aria-label="Previous">
+              <svg class="np-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path fill="currentColor" d="M6 6h2v12H6zm3.5 6 8.5 6V6z"/></svg>
+            </button>
+            <button type="button" class="np-play-btn" id="np-play-pause-btn" aria-label="Play" data-state="paused">
+              <svg class="np-icon icon-play" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path fill="currentColor" d="M8 5v14l11-7z"/></svg>
+              <svg class="np-icon icon-pause" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path fill="currentColor" d="M6 5h4v14H6zm8 0h4v14h-4z"/></svg>
+            </button>
+            <button type="button" class="np-ctrl-btn" id="np-next-btn" aria-label="Next">
+              <svg class="np-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path fill="currentColor" d="M16 6h2v12h-2zM6 18l8.5-6L6 6z"/></svg>
+            </button>
+          </div>
+        </div>
+      </div>
+    </section>
 
     <script type="module" src="/app.js"></script>
   </body>
