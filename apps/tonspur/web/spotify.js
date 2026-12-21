@@ -72,7 +72,7 @@ export function getMe(config) {
 export function searchCatalog(config, query, offset = 0) {
   const params = new URLSearchParams({
     q: query,
-    type: 'track,album,playlist,show',
+    type: 'track,album,playlist',
     limit: String(SEARCH_LIMIT),
     offset: String(offset),
   });
@@ -91,14 +91,6 @@ export function getUserPlaylists(config) {
   return apiRequest(config, '/me/playlists?limit=20');
 }
 
-export function getSavedShows(config) {
-  return apiRequest(config, '/me/shows?limit=20');
-}
-
-export function getSavedEpisodes(config) {
-  return apiRequest(config, '/me/episodes?limit=20');
-}
-
 export function getAlbum(config, id) {
   return apiRequest(config, `/albums/${encodeURIComponent(id)}`);
 }
@@ -113,14 +105,6 @@ export function getPlaylist(config, id) {
 
 export function getPlaylistItems(config, id) {
   return apiRequest(config, `/playlists/${encodeURIComponent(id)}/items?limit=50`);
-}
-
-export function getShow(config, id) {
-  return apiRequest(config, `/shows/${encodeURIComponent(id)}`);
-}
-
-export function getShowEpisodes(config, id) {
-  return apiRequest(config, `/shows/${encodeURIComponent(id)}/episodes?limit=20`);
 }
 
 export function transferPlayback(config, deviceId) {

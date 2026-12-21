@@ -27,9 +27,8 @@
       <section class="auth-panel" id="auth-view">
         <h1>Audio-only listening</h1>
         <p>
-          Sign in with your Spotify Premium account to search, browse, and play music and
-          audio-only podcasts directly in your browser. Video content is never displayed and is
-          blocked from playback.
+          Sign in with your Spotify Premium account to search, browse, and play music directly in
+          your browser. Video content is never displayed and is blocked from playback.
         </p>
         <button type="button" class="btn btn-primary" id="login-btn">Sign in with Spotify</button>
         <p class="auth-hint">
@@ -50,7 +49,7 @@
             <input
               id="search-input"
               type="search"
-              placeholder="Search music & podcasts..."
+              placeholder="Search music..."
               autocomplete="off"
               required
             />
@@ -60,7 +59,7 @@
 
         <section id="search-section">
           <p class="empty-hint" id="search-hint">
-            Search for music or audio podcasts. Only audio-only podcasts are shown.
+            Search for tracks, albums, or playlists.
           </p>
           <div id="search-results"></div>
         </section>
@@ -70,8 +69,6 @@
             <button type="button" class="subtab active" data-lib="tracks">Liked Songs</button>
             <button type="button" class="subtab" data-lib="albums">Albums</button>
             <button type="button" class="subtab" data-lib="playlists">Playlists</button>
-            <button type="button" class="subtab" data-lib="shows">Audio Podcasts</button>
-            <button type="button" class="subtab" data-lib="episodes">Saved Episodes</button>
           </div>
           <div id="library-results"></div>
         </section>

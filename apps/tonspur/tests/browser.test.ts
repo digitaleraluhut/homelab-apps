@@ -244,7 +244,7 @@ describe('tonspur browser contract tests', () => {
     }
   });
 
-  it('excludes video and mixed shows from search results, enforces limit <= 10, and renders no video/iframe', async (ctx) => {
+  it('searches music only (no podcasts in search or library UI), enforces limit <= 10, and renders no video/iframe', async (ctx) => {
     if (!browser) {
       ctx.skip();
       return;
@@ -254,17 +254,30 @@ describe('tonspur browser contract tests', () => {
     const page = await context.newPage();
     try {
       await signIn(page);
+
+      // Search placeholder and library subtabs do not surface podcasts.
+      const placeholder = (await page.getAttribute('#search-input', 'placeholder')) || '';
+      expect(placeholder.toLowerCase()).not.toContain('podcast');
+      const subtabKeys = await page.locator('.subtab').evaluateAll((els) =>
+        els.map((el) => (el as HTMLElement).dataset.lib),
+      );
+      expect(subtabKeys).toEqual(['tracks', 'albums', 'playlists']);
+
       await page.fill('#search-input', 'show');
       await page.click('#search-btn');
       await page.waitForSelector('#search-results .result-group');
 
       const resultsText = (await page.textContent('#search-results')) || '';
-      expect(resultsText).toContain('Quiet Frequencies');
       expect(resultsText).toContain('Midnight Signal');
+      expect(resultsText).toContain('Test Patterns');
+      expect(resultsText).toContain('My Evening Queue');
+      expect(resultsText).not.toContain('Audio Podcasts');
+      expect(resultsText).not.toContain('Quiet Frequencies');
       expect(resultsText).not.toContain('Studio Cameras Live');
       expect(resultsText).not.toContain('Hybrid Talk Show');
 
       expect(fake.searchRequests).toHaveLength(1);
+      expect(fake.searchRequests[0].type).toBe('track,album,playlist');
       expect(fake.searchRequests[0].limit).toBeLessThanOrEqual(10);
 
       // Cover art present; no <video> and no non-SDK <iframe>.
@@ -279,7 +292,7 @@ describe('tonspur browser contract tests', () => {
     }
   });
 
-  it('plays an audio podcast episode via PUT /v1/me/player/play on the SDK device', async (ctx) => {
+  it('plays a music track via PUT /v1/me/player/play and filters video episodes out of playlists fail-closed', async (ctx) => {
     if (!browser) {
       ctx.skip();
       return;
@@ -289,24 +302,32 @@ describe('tonspur browser contract tests', () => {
     const page = await context.newPage();
     try {
       await signIn(page);
-      await page.fill('#search-input', 'Quiet');
+      await page.fill('#search-input', 'Midnight');
       await page.click('#search-btn');
-      await page.waitForSelector('#search-results .card');
-
-      // Open the audio show "Quiet Frequencies"
-      const showCard = page.locator('#search-results .card', { hasText: 'Quiet Frequencies' });
-      await showCard.getByRole('button', { name: 'Open' }).click();
-
-      const episodeRow = page.locator('#detail-content .list-row', { hasText: 'Episode 1: Tape Hiss' });
-      await episodeRow.waitFor();
-      await episodeRow.getByRole('button', { name: 'Play' }).click();
+      const trackRow = page.locator('#search-results .list-row', { hasText: 'Midnight Signal' });
+      await trackRow.waitFor();
+      await trackRow.getByRole('button', { name: 'Play' }).click();
 
       await waitForCondition(() => fake.playRequests.length >= 1);
       expect(fake.playRequests).toHaveLength(1);
       expect(fake.playRequests[0]).toMatchObject({
         deviceId: 'fake-device-1',
-        body: { uris: ['spotify:episode:ep-audio-1'] },
+        body: { uris: ['spotify:track:track-1'] },
       });
+
+      // Opening a playlist that contains tracks, an audio episode, and a video episode must
+      // exclude the video episode fail-closed while keeping audio items playable.
+      await page.click('#tab-library');
+      await page.click('.subtab[data-lib="playlists"]');
+      const okCard = page.locator('#library-results .card', { hasText: 'My Evening Queue' });
+      await okCard.waitFor();
+      await okCard.getByRole('button', { name: 'Open' }).click();
+      await page.waitForSelector('#detail-content .list-row');
+
+      const detailText = (await page.textContent('#detail-content')) || '';
+      expect(detailText).toContain('Midnight Signal');
+      expect(detailText).toContain('Episode 1: Tape Hiss');
+      expect(detailText).not.toContain('Video Episode Hidden');
     } finally {
       await context.close();
     }

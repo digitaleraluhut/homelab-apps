@@ -1,12 +1,7 @@
 // Tonspur browser application entrypoint.
 // Plain ES modules, no bundler, no third-party runtime dependencies.
 
-import {
-  filterAudioEpisodes,
-  filterAudioShows,
-  filterPlaylistItems,
-  isAudioOnlyShow,
-} from './filter.js';
+import { filterPlaylistItems } from './filter.js';
 import {
   AuthError,
   clearSession,
@@ -23,11 +18,7 @@ import {
   getPlaylist,
   getPlaylistItems,
   getSavedAlbums,
-  getSavedEpisodes,
-  getSavedShows,
   getSavedTracks,
-  getShow,
-  getShowEpisodes,
   getUserPlaylists,
   searchCatalog,
   startPlayback,
@@ -367,7 +358,7 @@ async function openPlaylistDetail(playlist) {
     if (tracks.length === 0 && episodes.length === 0) {
       const empty = document.createElement('p');
       empty.className = 'empty-hint';
-      empty.textContent = 'No playable music tracks or audio-only podcast episodes in this playlist.';
+      empty.textContent = 'No playable audio tracks found in this playlist.';
       els.detailContent.appendChild(empty);
       return;
     }
@@ -388,33 +379,6 @@ async function openPlaylistDetail(playlist) {
       els.detailContent.appendChild(msg);
       return;
     }
-    handleError(err);
-  }
-}
-
-async function openShowDetail(show) {
-  openDetailView(show.name);
-  try {
-    const verifiedShow = await getShow(config, show.id);
-    if (!isAudioOnlyShow(verifiedShow)) {
-      const blocked = document.createElement('div');
-      blocked.className = 'notice';
-      blocked.setAttribute('role', 'alert');
-      blocked.textContent = 'This podcast is not marked as audio-only and is blocked in Tonspur.';
-      els.detailContent.appendChild(blocked);
-      return;
-    }
-    const episodesData = await getShowEpisodes(config, show.id);
-    const episodes = filterAudioEpisodes(episodesData?.items || [], verifiedShow);
-    if (episodes.length === 0) {
-      const empty = document.createElement('p');
-      empty.className = 'empty-hint';
-      empty.textContent = 'No episodes available for this audio podcast.';
-      els.detailContent.appendChild(empty);
-      return;
-    }
-    els.detailContent.appendChild(renderEpisodeList(episodes));
-  } catch (err) {
     handleError(err);
   }
 }
@@ -441,7 +405,6 @@ async function runSearch(query) {
     const tracks = data?.tracks?.items || [];
     const albums = data?.albums?.items || [];
     const playlists = (data?.playlists?.items || []).filter(Boolean);
-    const audioShows = filterAudioShows(data?.shows?.items || []);
 
     if (tracks.length > 0) {
       appendResultGroup(els.searchResults, 'Tracks', renderTrackList(tracks));
@@ -468,21 +431,11 @@ async function runSearch(query) {
         }),
       );
     }
-    if (audioShows.length > 0) {
-      appendResultGroup(
-        els.searchResults,
-        'Audio Podcasts',
-        renderCardGrid(audioShows, {
-          getSubtitle: (s) => s.publisher || 'Audio podcast',
-          onOpen: openShowDetail,
-        }),
-      );
-    }
 
     if (els.searchResults.childElementCount === 0) {
       const empty = document.createElement('p');
       empty.className = 'empty-hint';
-      empty.textContent = 'No matching music or audio-only podcasts found.';
+      empty.textContent = 'No matching music found.';
       els.searchResults.appendChild(empty);
     }
   } catch (err) {
@@ -534,27 +487,6 @@ async function loadLibrary(section) {
           onPlay: (p) => playPayload({ context_uri: p.uri }),
         }),
       );
-    } else if (section === 'shows') {
-      const data = await getSavedShows(config);
-      const shows = filterAudioShows((data?.items || []).map((i) => i.show).filter(Boolean));
-      if (shows.length === 0) {
-        els.libraryResults.textContent = 'No audio-only podcasts saved in your library.';
-        return;
-      }
-      els.libraryResults.appendChild(
-        renderCardGrid(shows, {
-          getSubtitle: (s) => s.publisher || 'Audio podcast',
-          onOpen: openShowDetail,
-        }),
-      );
-    } else if (section === 'episodes') {
-      const data = await getSavedEpisodes(config);
-      const episodes = filterAudioEpisodes((data?.items || []).map((i) => i.episode).filter(Boolean));
-      if (episodes.length === 0) {
-        els.libraryResults.textContent = 'No audio-only podcast episodes saved in your library.';
-        return;
-      }
-      els.libraryResults.appendChild(renderEpisodeList(episodes));
     }
   } catch (err) {
     handleError(err);
@@ -597,8 +529,6 @@ function updateNowPlaying(state) {
   } else {
     els.nowArt.hidden = true;
   }
-
-  const itemType = track.type === 'episode' ? 'episode' : 'track';
 
   setPlayPause(state.paused);
   currentDurationMs = Number(state.duration || track.duration_ms || 0);

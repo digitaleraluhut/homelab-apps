@@ -1,13 +1,13 @@
 # tonspur
 
-> Part of [homelab-apps](../../README.md) — an audio-only browser player for Spotify music and audio podcasts.
+> Part of [homelab-apps](../../README.md) — an audio-only browser player for Spotify music.
 
-Tonspur lets a person sign in directly in the browser with their own Spotify Premium account (Authorization Code with PKCE; no oauth2-proxy and no other login), browse/search music and audio-only podcasts via the Spotify Web API, and play audio via Spotify's official Web Playback SDK. It is **not** a network or media proxy and never renders video.
+Tonspur lets a person sign in directly in the browser with their own Spotify Premium account (Authorization Code with PKCE; no oauth2-proxy and no other login), browse/search music via the Spotify Web API, and play audio via Spotify's official Web Playback SDK. It is **not** a network or media proxy and never renders video.
 
 - **No custom container image**: plain HTML, CSS, and ES-module JavaScript in `web/` (no bundler, no runtime npm dependencies) are packaged with runtime `config.json` into a Kubernetes `ConfigMap` (well under 1 MiB) and served by a pinned `nginxinc/nginx-unprivileged` image on port `8080`.
 - **Fail-closed video exclusion**:
   - Zero `<video>` tags and zero embed `<iframe>` elements (CSP allows `frame-src https://sdk.scdn.co` solely for the Web Playback SDK's hidden `0×0` audio container iframe).
-  - Only podcast shows whose `media_type` is strictly `"audio"` are displayed or playable; `"mixed"`, `"video"`, and unknown shows (and their episodes) are hidden.
+  - Search and library UI surface music only (tracks, albums, playlists); any podcast episodes appearing inside playlists are filtered fail-closed so only shows whose `media_type` is strictly `"audio"` pass (`"mixed"`, `"video"`, and unknown shows are hidden).
   - Runtime kill-switch: on `player_state_changed`, if `current_track.media_type === "video"` (or `type` is not `"track"`/`"episode"`), the player immediately calls `pause()` and shows an alert banner.
 - **Security**: Pod Security `restricted` (`runAsNonRoot`, UID/GID `101`, `allowPrivilegeEscalation: false`, `capabilities.drop: ["ALL"]`, `seccompProfile: RuntimeDefault`, `readOnlyRootFilesystem: true` with `emptyDir` mounts for `/tmp` and `/var/cache/nginx`, `enableServiceLinks: false`), `AuthType.NONE` (Spotify PKCE is the only login).
 
