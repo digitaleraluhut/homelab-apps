@@ -181,6 +181,7 @@ process.on('unhandledRejection', fail);
     await new Promise((r) => setTimeout(r, 200));
   }
   records.sort((a, b) => (a.urn < b.urn ? -1 : a.urn > b.urn ? 1 : 0));
-  process.stdout.write(JSON.stringify(records));
-  process.exit(0);
+  // Exit only once stdout is flushed: a piped stdout is asynchronous, and exiting
+  // right after write() cuts the output off at the pipe buffer (64 KiB).
+  process.stdout.write(JSON.stringify(records), () => process.exit(0));
 })().catch(fail);
