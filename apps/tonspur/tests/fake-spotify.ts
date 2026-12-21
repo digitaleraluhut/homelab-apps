@@ -84,17 +84,25 @@ const FAKE_SDK_SCRIPT = `(() => {
   const log = (window.__fakeSpotifySdkLog = {
     connects: 0,
     disconnects: 0,
+    activates: 0,
     pauses: 0,
+    resumes: 0,
     toggles: 0,
     nexts: 0,
     previouses: 0,
     seeks: [],
     volumes: [],
+    playerOptions: null,
   });
 
   class FakePlayer {
     constructor(options) {
       this.options = options;
+      log.playerOptions = {
+        name: options?.name,
+        volume: options?.volume,
+        enableMediaSession: options?.enableMediaSession,
+      };
       this._listeners = new Map();
       this._state = null;
       window.__fakeSpotifyPlayer = this;
@@ -141,8 +149,16 @@ const FAKE_SDK_SCRIPT = `(() => {
       log.disconnects += 1;
     }
 
+    async activateElement() {
+      log.activates += 1;
+    }
+
     async pause() {
       log.pauses += 1;
+    }
+
+    async resume() {
+      log.resumes += 1;
     }
 
     async togglePlay() {

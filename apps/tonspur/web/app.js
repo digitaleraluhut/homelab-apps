@@ -9,7 +9,11 @@ import {
   loadSession,
   startLogin,
 } from './pkce.js';
-import { createPlayerController } from './player.js';
+import {
+  createPlayerController,
+  resolveNextAdvanceAction,
+  syncContextQueue,
+} from './player.js';
 import { createPlaylistManager } from './playlists.js';
 import {
   SpotifyApiError,
@@ -81,6 +85,8 @@ const els = {
 
 let config = null;
 let playerCtrl = null;
+let activeContextQueue = null;
+let lastTransferredDeviceId = null;
 let currentUser = null;
 let currentDetailPlaylistId = null;
 let activeTab = 'search';
@@ -204,16 +210,56 @@ const playlistMgr = createPlaylistManager({
   },
 });
 
-async function playPayload(payload) {
+async function playPayload(payload, queue = null) {
+  // Unlock audio element synchronously inside the user gesture (required on iOS Safari).
+  playerCtrl?.activateElement();
   const deviceId = playerCtrl?.getDeviceId();
   if (!deviceId) {
     showNotice('Player is still connecting to Spotify. Please wait a moment and try again.', 'warn');
     return;
   }
+  if (queue) {
+    activeContextQueue = queue;
+  } else if (payload?.context_uri) {
+    activeContextQueue = {
+      contextUri: payload.context_uri,
+      uris: null,
+      index: 0,
+      hasMore: true,
+    };
+  } else {
+    activeContextQueue = null;
+  }
+  playerCtrl?.notePlaybackRequest();
   try {
     await startPlayback(config, deviceId, payload);
   } catch (err) {
     handleError(err);
+  }
+}
+
+async function advanceAfterTrackEnd({ finishedTrack, state }) {
+  const action = resolveNextAdvanceAction(activeContextQueue, finishedTrack, state);
+  if (action.type === 'none') return;
+  if (typeof action.nextIndex === 'number' && activeContextQueue) {
+    activeContextQueue = { ...activeContextQueue, index: action.nextIndex };
+  }
+  if (action.type === 'sdk-next') {
+    try {
+      await playerCtrl?.nextTrack();
+      return;
+    } catch {
+      if (!action.payload) return;
+    }
+  }
+  if (action.payload) {
+    const deviceId = playerCtrl?.getDeviceId();
+    if (!deviceId) return;
+    try {
+      await startPlayback(config, deviceId, action.payload);
+    } catch (err) {
+      handleError(err);
+    }
   }
 }
 
@@ -300,6 +346,7 @@ function setDeviceStatus(message, isError = false) {
 function renderTrackList(tracks, contextUri = null, options = {}) {
   const list = document.createElement('div');
   list.className = 'list';
+  const queueUris = options.queueUris || (contextUri ? tracks.map((t) => t.uri).filter(Boolean) : null);
 
   for (const track of tracks) {
     const row = document.createElement('div');
@@ -342,7 +389,11 @@ function renderTrackList(tracks, contextUri = null, options = {}) {
     playBtn.textContent = 'Play';
     playBtn.addEventListener('click', () => {
       if (contextUri) {
-        playPayload({ context_uri: contextUri, offset: { uri: track.uri } });
+        const index = options.queueIndices?.get(track) ?? queueUris.indexOf(track.uri);
+        const queue = queueUris
+          ? { contextUri, uris: queueUris, index: Math.max(0, index), hasMore: Boolean(options.hasMore) }
+          : null;
+        playPayload({ context_uri: contextUri, offset: { uri: track.uri } }, queue);
       } else {
         playPayload({ uris: [track.uri] });
       }
@@ -356,9 +407,10 @@ function renderTrackList(tracks, contextUri = null, options = {}) {
   return list;
 }
 
-function renderEpisodeList(episodes) {
+function renderEpisodeList(episodes, contextUri = null, options = {}) {
   const list = document.createElement('div');
   list.className = 'list';
+  const queueUris = options.queueUris || (contextUri ? episodes.map((e) => e.uri).filter(Boolean) : null);
 
   for (const ep of episodes) {
     const row = document.createElement('div');
@@ -384,7 +436,17 @@ function renderEpisodeList(episodes) {
     playBtn.type = 'button';
     playBtn.className = 'btn btn-primary btn-sm';
     playBtn.textContent = 'Play';
-    playBtn.addEventListener('click', () => playPayload({ uris: [ep.uri] }));
+    playBtn.addEventListener('click', () => {
+      if (contextUri) {
+        const index = options.queueIndices?.get(ep) ?? queueUris.indexOf(ep.uri);
+        const queue = queueUris
+          ? { contextUri, uris: queueUris, index: Math.max(0, index), hasMore: Boolean(options.hasMore) }
+          : null;
+        playPayload({ context_uri: contextUri, offset: { uri: ep.uri } }, queue);
+      } else {
+        playPayload({ uris: [ep.uri] });
+      }
+    });
     actions.append(playBtn);
 
     row.append(meta, actions);
@@ -478,7 +540,9 @@ async function openAlbumDetail(album) {
       els.detailContent.textContent = 'No playable tracks found in this album.';
       return;
     }
-    els.detailContent.appendChild(renderTrackList(tracks, album.uri));
+    els.detailContent.appendChild(
+      renderTrackList(tracks, album.uri, { hasMore: Boolean(tracksData?.next) }),
+    );
   } catch (err) {
     handleError(err);
   }
@@ -509,13 +573,20 @@ async function openPlaylistDetail(playlist) {
       els.detailContent.appendChild(empty);
       return;
     }
+    const playlistUri =
+      effectivePlaylist.uri || (effectivePlaylist.id ? `spotify:playlist:${effectivePlaylist.id}` : null);
+    const queueOpts = {
+      queueUris: allowed.map((m) => m.uri).filter(Boolean),
+      queueIndices: new Map(allowed.map((m, idx) => [m, idx])),
+      hasMore: Boolean(itemsData?.next),
+    };
     if (tracks.length > 0) {
       els.detailContent.appendChild(
-        renderTrackList(tracks, effectivePlaylist.uri, { playlist: effectivePlaylist }),
+        renderTrackList(tracks, playlistUri, { playlist: effectivePlaylist, ...queueOpts }),
       );
     }
     if (episodes.length > 0) {
-      els.detailContent.appendChild(renderEpisodeList(episodes));
+      els.detailContent.appendChild(renderEpisodeList(episodes, playlistUri, queueOpts));
     }
   } catch (err) {
     if (err instanceof SpotifyApiError && err.status === 403) {
@@ -767,6 +838,8 @@ function showSignedOut() {
   setNowPlayingAddableTrack(null);
   currentUser = null;
   currentDetailPlaylistId = null;
+  activeContextQueue = null;
+  lastTransferredDeviceId = null;
   if (playerCtrl) {
     playerCtrl.disconnect();
     playerCtrl = null;
@@ -807,13 +880,35 @@ async function enterSignedInApp() {
   playerCtrl = createPlayerController(config, {
     onReady: (deviceId) => {
       setDeviceStatus('Player ready', false);
-      transferPlayback(config, deviceId).catch(() => {});
+      if (lastTransferredDeviceId !== deviceId) {
+        lastTransferredDeviceId = deviceId;
+        transferPlayback(config, deviceId).catch(() => {
+          if (lastTransferredDeviceId === deviceId) lastTransferredDeviceId = null;
+        });
+      }
     },
     onNotReady: () => {
+      lastTransferredDeviceId = null;
       setDeviceStatus('Player offline', true);
     },
     onStateChange: (state) => {
+      if (state && !state.paused && !state.blocked) {
+        els.notices.querySelector('[data-testid="autoplay-blocked-notice"]')?.remove();
+      }
+      if (state && !state.blocked) {
+        activeContextQueue = syncContextQueue(activeContextQueue, state);
+      }
       updateNowPlaying(state);
+    },
+    onTrackEnded: (info) => {
+      advanceAfterTrackEnd(info);
+    },
+    onAutoplayFailed: () => {
+      showNotice(
+        'Autoplay was blocked by your browser. Tap Play to continue.',
+        'warn',
+        'autoplay-blocked-notice',
+      );
     },
     onBlocked: (reason) => {
       showNotice(reason, 'error', 'video-blocked-notice');

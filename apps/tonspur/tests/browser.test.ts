@@ -1125,4 +1125,264 @@ describe('tonspur browser contract tests', () => {
       }
     });
   }
+
+  it('activates the SDK element on Play, auto-advances through playlist items in order after track end, and stops before filtered video episodes', async (ctx) => {
+    if (!browser) {
+      ctx.skip();
+      return;
+    }
+
+    const context = await browser.newContext();
+    const page = await context.newPage();
+    try {
+      await signIn(page);
+
+      // Verify enableMediaSession is enabled on the SDK Player instance.
+      const playerOpts = await page.evaluate(() => (window as any).__fakeSpotifySdkLog.playerOptions);
+      expect(playerOpts?.enableMediaSession).toBe(true);
+
+      // Open "My Evening Queue" ([track-1, track-2, ep-audio-1, (filtered) ep-video-1]).
+      await page.click('#tab-library');
+      await page.click('.subtab[data-lib="playlists"]');
+      const plCard = page.locator('#library-results .card', { hasText: 'My Evening Queue' });
+      await plCard.waitFor();
+      await plCard.getByRole('button', { name: 'Open' }).click();
+      await page.waitForSelector('#detail-content .list-row');
+
+      // Start the first track in the playlist.
+      const firstRow = page.locator('#detail-content .list-row', { hasText: 'Midnight Signal' });
+      await firstRow.getByRole('button', { name: 'Play', exact: true }).click();
+      await waitForCondition(() => fake.playRequests.length >= 1);
+
+      expect(fake.playRequests[0]).toMatchObject({
+        deviceId: 'fake-device-1',
+        body: {
+          context_uri: 'spotify:playlist:playlist-ok',
+          offset: { uri: 'spotify:track:track-1' },
+        },
+      });
+      // activateElement() must have been called inside the Play click gesture for iOS Safari.
+      const activatesAfterPlay = await page.evaluate(() => (window as any).__fakeSpotifySdkLog.activates);
+      expect(activatesAfterPlay).toBeGreaterThanOrEqual(1);
+
+      // 1. Track 1 plays and then ends in a stalled paused@0 state while SDK knows next_tracks=[track-2].
+      await page.evaluate(() => {
+        const player = (window as any).__fakeSpotifyPlayer;
+        const track1 = {
+          id: 'track-1',
+          uri: 'spotify:track:track-1',
+          type: 'track',
+          media_type: 'audio',
+          name: 'Midnight Signal',
+          artists: [{ name: 'The Oscillators' }],
+          album: { name: 'Test Patterns', uri: 'spotify:album:album-1', images: [] },
+        };
+        const track2 = {
+          id: 'track-2',
+          uri: 'spotify:track:track-2',
+          type: 'track',
+          media_type: 'audio',
+          name: 'Analog Drift',
+          artists: [{ name: 'The Oscillators' }],
+          album: { name: 'Test Patterns', uri: 'spotify:album:album-1', images: [] },
+        };
+        player.emit('player_state_changed', {
+          paused: false,
+          position: 210_000,
+          duration: 215_000,
+          context: { uri: 'spotify:playlist:playlist-ok' },
+          track_window: { current_track: track1, next_tracks: [track2], previous_tracks: [] },
+        });
+        player.emit('player_state_changed', {
+          paused: true,
+          position: 0,
+          duration: 215_000,
+          context: { uri: 'spotify:playlist:playlist-ok' },
+          track_window: { current_track: track1, next_tracks: [track2], previous_tracks: [track1] },
+        });
+      });
+
+      await page.waitForFunction(() => (window as any).__fakeSpotifySdkLog.nexts >= 1, undefined, {
+        timeout: 2000,
+      });
+
+      // 2. Track 2 plays and ends with empty next_tracks -> app falls back to PUT /me/player/play
+      //    for the next allowed playlist item in order (ep-audio-1).
+      await page.evaluate(() => {
+        const player = (window as any).__fakeSpotifyPlayer;
+        const track2 = {
+          id: 'track-2',
+          uri: 'spotify:track:track-2',
+          type: 'track',
+          media_type: 'audio',
+          name: 'Analog Drift',
+          artists: [{ name: 'The Oscillators' }],
+          album: { name: 'Test Patterns', uri: 'spotify:album:album-1', images: [] },
+        };
+        player.emit('player_state_changed', {
+          paused: false,
+          position: 195_000,
+          duration: 198_000,
+          context: { uri: 'spotify:playlist:playlist-ok' },
+          track_window: { current_track: track2, next_tracks: [], previous_tracks: [] },
+        });
+        player.emit('player_state_changed', {
+          paused: true,
+          position: 0,
+          duration: 198_000,
+          context: { uri: 'spotify:playlist:playlist-ok' },
+          track_window: { current_track: track2, next_tracks: [], previous_tracks: [track2] },
+        });
+      });
+
+      await waitForCondition(() => fake.playRequests.length >= 2);
+      expect(fake.playRequests[1]).toMatchObject({
+        deviceId: 'fake-device-1',
+        body: {
+          context_uri: 'spotify:playlist:playlist-ok',
+          offset: { uri: 'spotify:episode:ep-audio-1' },
+        },
+      });
+
+      // 3. Allowed audio episode finishes (only the filtered-out video episode remains in the playlist):
+      //    must NOT advance further into the video episode.
+      const nextsBeforeEpEnd = await page.evaluate(() => (window as any).__fakeSpotifySdkLog.nexts);
+      await page.evaluate(() => {
+        const player = (window as any).__fakeSpotifyPlayer;
+        const epAudio = {
+          id: 'ep-audio-1',
+          uri: 'spotify:episode:ep-audio-1',
+          type: 'episode',
+          media_type: 'audio',
+          name: 'Episode 1: Tape Hiss',
+          artists: [],
+          album: { name: 'Quiet Frequencies', images: [] },
+        };
+        player.emit('player_state_changed', {
+          paused: false,
+          position: 1_795_000,
+          duration: 1_800_000,
+          context: { uri: 'spotify:playlist:playlist-ok' },
+          track_window: { current_track: epAudio, next_tracks: [], previous_tracks: [] },
+        });
+        player.emit('player_state_changed', {
+          paused: true,
+          position: 0,
+          duration: 1_800_000,
+          context: { uri: 'spotify:playlist:playlist-ok' },
+          track_window: { current_track: epAudio, next_tracks: [], previous_tracks: [epAudio] },
+        });
+      });
+      await page.waitForTimeout(500);
+      expect(fake.playRequests).toHaveLength(2);
+      expect(await page.evaluate(() => (window as any).__fakeSpotifySdkLog.nexts)).toBe(nextsBeforeEpEnd);
+    } finally {
+      await context.close();
+    }
+  });
+
+  it('keeps the audio-only kill-switch active on playlist track transitions and surfaces autoplay_failed until resumed', async (ctx) => {
+    if (!browser) {
+      ctx.skip();
+      return;
+    }
+
+    const context = await browser.newContext();
+    const page = await context.newPage();
+    try {
+      await signIn(page);
+
+      // Start playlist playback.
+      await page.click('#tab-library');
+      await page.click('.subtab[data-lib="playlists"]');
+      const plCard = page.locator('#library-results .card', { hasText: 'My Evening Queue' });
+      await plCard.waitFor();
+      await plCard.getByRole('button', { name: 'Play', exact: true }).click();
+      await waitForCondition(() => fake.playRequests.length >= 1);
+
+      // Track 1 plays, then SDK transitions directly to a blocked video item.
+      await page.evaluate(() => {
+        const player = (window as any).__fakeSpotifyPlayer;
+        const track1 = {
+          id: 'track-1',
+          uri: 'spotify:track:track-1',
+          type: 'track',
+          media_type: 'audio',
+          name: 'Midnight Signal',
+          artists: [{ name: 'The Oscillators' }],
+          album: { name: 'Test Patterns', uri: 'spotify:album:album-1', images: [] },
+        };
+        const videoEp = {
+          id: 'ep-video-1',
+          uri: 'spotify:episode:ep-video-1',
+          type: 'episode',
+          media_type: 'video',
+          name: 'Video Episode Hidden',
+          artists: [],
+          album: { name: 'Studio Cameras Live', images: [] },
+        };
+        player.emit('player_state_changed', {
+          paused: false,
+          position: 210_000,
+          duration: 215_000,
+          context: { uri: 'spotify:playlist:playlist-ok' },
+          track_window: { current_track: track1, next_tracks: [videoEp], previous_tracks: [] },
+        });
+        player.emit('player_state_changed', {
+          paused: false,
+          position: 0,
+          duration: 1_200_000,
+          context: { uri: 'spotify:playlist:playlist-ok' },
+          track_window: { current_track: videoEp, next_tracks: [], previous_tracks: [track1] },
+        });
+      });
+
+      const blockedNotice = page.locator('[data-testid="video-blocked-notice"]');
+      await blockedNotice.waitFor();
+      expect(await page.textContent('#now-title')).toBe('Playback blocked');
+
+      // Wait past auto-advance delay: must remain paused, never resume, never skip/play another track.
+      await page.waitForTimeout(500);
+      const logAfterBlock = await page.evaluate(() => (window as any).__fakeSpotifySdkLog);
+      expect(logAfterBlock.pauses).toBeGreaterThanOrEqual(1);
+      expect(logAfterBlock.resumes).toBe(0);
+      expect(logAfterBlock.nexts).toBe(0);
+      expect(fake.playRequests).toHaveLength(1);
+
+      // Simulate user playing an allowed track again and hitting Safari autoplay_failed -> notice shown,
+      // then dismissed automatically once playback resumes.
+      await plCard.getByRole('button', { name: 'Play', exact: true }).click();
+      await waitForCondition(() => fake.playRequests.length >= 2);
+      await page.evaluate(() => {
+        (window as any).__fakeSpotifyPlayer.emit('autoplay_failed', { message: 'Autoplay blocked' });
+      });
+      const autoplayNotice = page.locator('[data-testid="autoplay-blocked-notice"]');
+      await autoplayNotice.waitFor();
+
+      await page.evaluate(() => {
+        (window as any).__fakeSpotifyPlayer.emit('player_state_changed', {
+          paused: false,
+          position: 1000,
+          duration: 215_000,
+          context: { uri: 'spotify:playlist:playlist-ok' },
+          track_window: {
+            current_track: {
+              id: 'track-1',
+              uri: 'spotify:track:track-1',
+              type: 'track',
+              media_type: 'audio',
+              name: 'Midnight Signal',
+              artists: [{ name: 'The Oscillators' }],
+              album: { name: 'Test Patterns', uri: 'spotify:album:album-1', images: [] },
+            },
+            next_tracks: [],
+            previous_tracks: [],
+          },
+        });
+      });
+      await autoplayNotice.waitFor({ state: 'detached' });
+    } finally {
+      await context.close();
+    }
+  });
 });
