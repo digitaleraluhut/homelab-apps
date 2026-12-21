@@ -78,19 +78,7 @@ body {
   font-size: 0.85rem;
 }
 
-.spotify-logo {
-  width: 22px;
-  height: 22px;
-  color: var(--accent);
-  flex-shrink: 0;
-}
 
-.spotify-logo-sm {
-  width: 15px;
-  height: 15px;
-  color: var(--accent);
-  flex-shrink: 0;
-}
 
 .user-controls {
   display: flex;
@@ -362,19 +350,7 @@ body {
   margin: 0;
 }
 
-.spotify-link {
-  display: inline-flex;
-  align-items: center;
-  gap: 0.3rem;
-  color: var(--muted);
-  font-size: 0.78rem;
-  text-decoration: none;
-}
 
-.spotify-link:hover {
-  color: var(--text);
-  text-decoration: underline;
-}
 
 .player-bar {
   position: fixed;

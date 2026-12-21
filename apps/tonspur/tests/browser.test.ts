@@ -267,11 +267,13 @@ describe('tonspur browser contract tests', () => {
       expect(fake.searchRequests).toHaveLength(1);
       expect(fake.searchRequests[0].limit).toBeLessThanOrEqual(10);
 
-      // Cover art and Spotify attribution links present; no <video> and no non-SDK <iframe>.
+      // Cover art present; no <video> and no non-SDK <iframe>.
       expect(await page.locator('video').count()).toBe(0);
       expect(await page.locator('iframe:not([src^="https://sdk.scdn.co/"])').count()).toBe(0);
       expect(await page.locator('#search-results img').count()).toBeGreaterThan(0);
-      expect(await page.locator('#search-results a[href^="https://open.spotify.com/"]').count()).toBeGreaterThan(0);
+      // No way out to Spotify's own player: no links to open.spotify.com, no Spotify logo.
+      expect(await page.locator('a[href*="open.spotify.com"]').count()).toBe(0);
+      expect(await page.locator('svg.spotify-logo, svg.spotify-logo-sm').count()).toBe(0);
     } finally {
       await context.close();
     }

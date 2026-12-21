@@ -31,6 +31,8 @@ Tonspur lets a person sign in directly in the browser with their own Spotify Pre
 ## Browsers (tested by the owner, 2026-12-21)
 
 - **Works:** Safari on iOS. Volume comes from the device (the app has no volume control).
+- The app has no links to Spotify's own player and no Spotify logo (owner, 2026-12-21), so nothing leads
+  to video; only the text "Powered by Spotify" remains.
 - **Does not play: Firefox** (macOS), also with Enhanced Tracking Protection off: login and library
   work, but the license request of Spotify's embedded player
   (`POST https://api.spotify.com/v1/widevine-license/v1/audio/license`) returns 403 and the SDK reports
