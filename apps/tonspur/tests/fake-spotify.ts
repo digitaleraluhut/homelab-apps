@@ -27,6 +27,12 @@ export interface PlaylistMutationRecord {
   body?: Record<string, unknown>;
 }
 
+export type FakeRefreshFailure =
+  | null
+  | 'network_drop'
+  | 'invalid_grant'
+  | { status: number; body?: unknown };
+
 export interface FakeSpotifyServer {
   baseUrl: string;
   accountsBase: string;
@@ -40,6 +46,7 @@ export interface FakeSpotifyServer {
   refreshCount: number;
   forceNextUnauthorized: boolean;
   forceNextPlaylistForbidden: boolean;
+  nextRefreshFailure: FakeRefreshFailure;
   reset(): void;
   close(): Promise<void>;
 }
@@ -220,6 +227,7 @@ export async function startFakeSpotify(): Promise<FakeSpotifyServer> {
     refreshCount: 0,
     forceNextUnauthorized: false,
     forceNextPlaylistForbidden: false,
+    nextRefreshFailure: null as FakeRefreshFailure,
   };
 
   interface StoredPlaylist {
@@ -558,6 +566,20 @@ export async function startFakeSpotify(): Promise<FakeSpotifyServer> {
       }
 
       if (grantType === 'refresh_token') {
+        if (state.nextRefreshFailure) {
+          const failure = state.nextRefreshFailure;
+          state.nextRefreshFailure = null;
+          if (failure === 'network_drop') {
+            req.socket.destroy();
+            return;
+          }
+          if (failure === 'invalid_grant') {
+            sendJson(res, 400, { error: 'invalid_grant', error_description: 'Refresh token revoked' });
+            return;
+          }
+          sendJson(res, failure.status, failure.body ?? { error: 'temporarily_unavailable' });
+          return;
+        }
         const refreshToken = params.get('refresh_token') || '';
         const expectedClient = validRefreshTokens.get(refreshToken);
         if (!expectedClient || expectedClient !== clientId) {
@@ -888,6 +910,12 @@ export async function startFakeSpotify(): Promise<FakeSpotifyServer> {
     set forceNextPlaylistForbidden(v: boolean) {
       state.forceNextPlaylistForbidden = v;
     },
+    get nextRefreshFailure() {
+      return state.nextRefreshFailure;
+    },
+    set nextRefreshFailure(v: FakeRefreshFailure) {
+      state.nextRefreshFailure = v;
+    },
     reset() {
       pendingCodes.clear();
       validAccessTokens.clear();
@@ -900,6 +928,7 @@ export async function startFakeSpotify(): Promise<FakeSpotifyServer> {
       state.refreshCount = 0;
       state.forceNextUnauthorized = false;
       state.forceNextPlaylistForbidden = false;
+      state.nextRefreshFailure = null;
       initPlaylistsStore();
     },
     close() {

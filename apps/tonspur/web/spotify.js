@@ -1,7 +1,7 @@
 // Spotify Web API client for Tonspur (direct from browser, no proxy).
 // Respects 2026 Personal Tier limits (search limit <= 10, /playlists/{id}/items, explicit 403/429 handling).
 
-import { getValidAccessToken, refreshAccessToken } from './pkce.js';
+import { TransientAuthError, getValidAccessToken, refreshAccessToken } from './pkce.js';
 
 export const SEARCH_LIMIT = 10;
 
@@ -14,8 +14,8 @@ export class SpotifyApiError extends Error {
   }
 }
 
-async function apiRequest(config, path, options = {}, retried = false) {
-  const token = await getValidAccessToken(config);
+async function apiRequest(config, path, options = {}, retryState = { retried: false, tokenOverride: null }) {
+  const token = retryState.tokenOverride || (await getValidAccessToken(config));
   if (!token) {
     throw new SpotifyApiError(401, 'Not signed in.');
   }
@@ -30,9 +30,12 @@ async function apiRequest(config, path, options = {}, retried = false) {
 
   const res = await fetch(url, { ...options, headers });
 
-  if (res.status === 401 && !retried) {
-    await refreshAccessToken(config);
-    return apiRequest(config, path, options, true);
+  if (res.status === 401 && !retryState.retried) {
+    const refreshed = await refreshAccessToken(config, { failedToken: token });
+    return apiRequest(config, path, options, {
+      retried: true,
+      tokenOverride: refreshed.accessToken,
+    });
   }
 
   if (res.status === 204) return null;
@@ -50,6 +53,14 @@ async function apiRequest(config, path, options = {}, retried = false) {
   if (!res.ok) {
     const apiMessage = json?.error?.message || json?.message || res.statusText || 'Request failed';
     const reason = json?.error?.reason || json?.reason || '';
+    if (res.status === 401) {
+      // Token refresh already succeeded without invalid_grant, so keep the stored session
+      // instead of throwing SpotifyApiError(401) which triggers a forced sign-out.
+      throw new TransientAuthError(`Spotify temporarily rejected the refreshed token (401): ${apiMessage}`, {
+        status: 401,
+        retryable: true,
+      });
+    }
     if (res.status === 429) {
       const retryAfter = res.headers.get('Retry-After');
       const kind = reason === 'QUOTA_EXCEEDED' ? 'Spotify API quota exceeded' : 'Spotify rate limit reached';
