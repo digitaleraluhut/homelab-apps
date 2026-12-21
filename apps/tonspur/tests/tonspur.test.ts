@@ -42,8 +42,9 @@ describe('tonspur rendered resources', () => {
     }
 
     const cfg = JSON.parse(webConfigMap.data['config.json']);
+    // The client id is the stack's own value (Pulumi.dev.yaml); the contract is only that one is set.
     expect(cfg).toEqual({
-      clientId: 'REPLACE-WITH-SPOTIFY-CLIENT-ID',
+      clientId: expect.stringMatching(/\S/),
       redirectUri: 'https://tonspur.example.org/callback',
       accountsBase: 'https://accounts.spotify.com',
       apiBase: 'https://api.spotify.com/v1',
