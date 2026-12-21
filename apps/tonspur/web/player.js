@@ -39,6 +39,15 @@ function loadSdk(sdkUrl) {
 const DEFAULT_AUTO_ADVANCE_DELAY_MS = 350;
 const TRACK_END_WINDOW_MS = 3000;
 
+export function computePlaybackPosition(clock, nowMs = Date.now()) {
+  if (!clock || !clock.hasTrack) return 0;
+  const duration = Math.max(0, Number(clock.durationMs) || 0);
+  const basePos = Math.max(0, Number(clock.basePositionMs) || 0);
+  const elapsed = clock.paused ? 0 : Math.max(0, nowMs - Number(clock.baseTimestampMs ?? nowMs));
+  const raw = basePos + elapsed;
+  return duration > 0 ? Math.min(raw, duration) : raw;
+}
+
 export function hasLikelyEnded(prevTrack, state, nowMs = Date.now()) {
   if (!prevTrack) return false;
   if (state) {
@@ -398,8 +407,60 @@ export function createPlayerController(config, callbacks) {
     },
     seek(positionMs) {
       cancelPendingAdvance();
-      lastPlayingTrack = null;
-      return player ? player.seek(positionMs) : Promise.resolve();
+      const currentTrack = lastState?.track_window?.current_track || null;
+      const duration = Number(
+        lastState?.duration || currentTrack?.duration_ms || lastPlayingTrack?.duration || 0,
+      );
+      const rawPos = Number(positionMs);
+      const clampedPos = Number.isFinite(rawPos)
+        ? Math.max(0, duration > 0 ? Math.min(rawPos, duration) : rawPos)
+        : 0;
+      const now = Date.now();
+
+      const isPlayingAllowed = Boolean(
+        lastState &&
+          !lastState.paused &&
+          !lastState.blocked &&
+          !userPaused &&
+          !blockedByKillSwitch &&
+          currentTrack &&
+          !checkPlaybackTrack(currentTrack).blocked,
+      );
+
+      // Keep tracking the active playing track across mid-track seeks so auto-advance still works
+      // if the SDK emits no intermediate player_state_changed before track end. Seeking directly
+      // to the end (>= duration) or while paused clears lastPlayingTrack so nothing auto-advances.
+      if (isPlayingAllowed && (duration <= 0 || clampedPos < duration)) {
+        lastAdvancedFromUri = null;
+        lastPlayingTrack = {
+          uri: currentTrack.uri,
+          id: currentTrack.id || null,
+          duration,
+          position: clampedPos,
+          maxPosition: clampedPos,
+          timestamp: now,
+          contextUri: lastState.context?.uri || lastPlayingTrack?.contextUri || null,
+          nextTracks: Array.isArray(lastState.track_window?.next_tracks)
+            ? lastState.track_window.next_tracks
+            : lastPlayingTrack?.nextTracks || [],
+          disallowSkipNext: Boolean(
+            lastState.disallows?.skipping_next ?? lastPlayingTrack?.disallowSkipNext,
+          ),
+          repeatMode: Number(lastState.repeat_mode ?? lastPlayingTrack?.repeatMode ?? 0),
+        };
+      } else {
+        lastPlayingTrack = null;
+      }
+
+      if (lastState && !lastState.blocked) {
+        lastState = {
+          ...lastState,
+          position: clampedPos,
+          timestamp: now,
+        };
+      }
+
+      return player ? player.seek(clampedPos) : Promise.resolve();
     },
     disconnect() {
       cancelPendingAdvance();

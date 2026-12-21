@@ -606,6 +606,20 @@ describe('tonspur browser contract tests', () => {
       await page.click('#now-album');
       expect(await page.isVisible('#now-playing-dialog')).toBe(false);
 
+      // Re-emit fresh track state (clicking #seek-slider above legitimately updated the seek position).
+      await emitTrack({
+        name: 'Midnight Signal',
+        artist: 'The Oscillators',
+        paused: false,
+        position: 45_000,
+        duration: 215_000,
+        images: [
+          { url: `${fake.baseUrl}/art/album-1-64.svg`, width: 64, height: 64 },
+          { url: `${fake.baseUrl}/art/album-1-640.svg`, width: 640, height: 640 },
+          { url: `${fake.baseUrl}/art/album-1-300.svg`, width: 300, height: 300 },
+        ],
+      });
+
       // Clicking the cover/title area opens the fullscreen Now Playing dialog.
       await page.click('#now-playing-trigger');
       const dialog = page.locator('#now-playing-dialog');
@@ -623,7 +637,7 @@ describe('tonspur browser contract tests', () => {
       expect(await page.textContent('#np-title')).toBe('Midnight Signal');
       expect(await page.textContent('#np-subtitle')).toBe('The Oscillators');
       expect(await page.textContent('#np-album')).toBe('Test Patterns');
-      expect(await page.textContent('#np-time-pos')).toBe('0:45');
+      expect(await page.textContent('#np-time-pos')).toMatch(/^0:4[56]$/);
       expect(await page.textContent('#np-time-dur')).toBe('3:35');
       expect(await page.getAttribute('#np-play-pause-btn', 'aria-label')).toBe('Pause');
 
@@ -1482,6 +1496,282 @@ describe('tonspur browser contract tests', () => {
       await page.waitForSelector('#auth-view:not([hidden])');
       await page.waitForSelector('[data-testid="auth-error"]');
       expect(await page.evaluate(() => localStorage.getItem('tonspur_session'))).toBeNull();
+    } finally {
+      await context.close();
+    }
+  });
+
+  it('opens playlists and albums via cover click, title click, and keyboard in Search and Library without affecting Play buttons', async (ctx) => {
+    if (!browser) {
+      ctx.skip();
+      return;
+    }
+
+    const context = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+    const page = await context.newPage();
+    try {
+      await signIn(page);
+
+      // 1. Search view: Playlist card cover click, title click, keyboard Enter, and Play isolation.
+      await page.fill('#search-input', 'test');
+      await page.click('#search-btn');
+      await page.waitForSelector('#search-results .card');
+
+      const searchPlaylistCard = page.locator('#search-results .card', { hasText: 'My Evening Queue' });
+      const searchAlbumCard = page.locator('#search-results .card', { hasText: 'Test Patterns' });
+
+      // Clicking Play on a playlist card only starts playback and keeps detail closed.
+      await searchPlaylistCard.getByRole('button', { name: 'Play', exact: true }).click();
+      await waitForCondition(() => fake.playRequests.length >= 1);
+      expect(fake.playRequests.at(-1)?.body).toEqual({ context_uri: 'spotify:playlist:playlist-ok' });
+      expect(await page.isVisible('#detail-section')).toBe(false);
+
+      // Clicking the playlist cover opens playlist detail.
+      await searchPlaylistCard.locator('.card-art').click();
+      await page.waitForSelector('#detail-content .list-row');
+      expect(await page.textContent('#detail-title')).toBe('My Evening Queue');
+      expect(await page.textContent('#detail-content')).not.toContain('Video Episode Hidden');
+
+      // Back -> clicking the playlist title also opens detail.
+      await page.click('#detail-back-btn');
+      await page.waitForSelector('#search-section:not([hidden])');
+      await searchPlaylistCard.locator('.card-title').click();
+      await page.waitForSelector('#detail-content .list-row');
+      expect(await page.textContent('#detail-title')).toBe('My Evening Queue');
+
+      // Back -> keyboard Enter on the card open trigger opens playlist detail.
+      await page.click('#detail-back-btn');
+      await searchPlaylistCard.locator('.card-open-trigger').focus();
+      await page.keyboard.press('Enter');
+      await page.waitForSelector('#detail-content .list-row');
+      expect(await page.textContent('#detail-title')).toBe('My Evening Queue');
+
+      // Back -> Album card in Search: Play stays on search, cover click opens album detail.
+      await page.click('#detail-back-btn');
+      await searchAlbumCard.getByRole('button', { name: 'Play', exact: true }).click();
+      await waitForCondition(() => fake.playRequests.length >= 2);
+      expect(fake.playRequests.at(-1)?.body).toEqual({ context_uri: 'spotify:album:album-1' });
+      expect(await page.isVisible('#detail-section')).toBe(false);
+
+      await searchAlbumCard.locator('.card-art').click();
+      await page.waitForSelector('#detail-content .list-row');
+      expect(await page.textContent('#detail-title')).toBe('Test Patterns');
+
+      // 2. Library view: Playlists (cover click, Space key, Play isolation).
+      await page.click('#tab-library');
+      await page.click('.subtab[data-lib="playlists"]');
+      const libPlaylistCard = page.locator('#library-results .card', { hasText: 'My Evening Queue' });
+      await libPlaylistCard.waitFor();
+
+      await libPlaylistCard.getByRole('button', { name: 'Play', exact: true }).click();
+      await waitForCondition(() => fake.playRequests.length >= 3);
+      expect(await page.isVisible('#detail-section')).toBe(false);
+
+      await libPlaylistCard.locator('.card-art').click();
+      await page.waitForSelector('#detail-content .list-row');
+      expect(await page.textContent('#detail-title')).toBe('My Evening Queue');
+
+      await page.click('#detail-back-btn');
+      await libPlaylistCard.locator('.card-open-trigger').focus();
+      await page.keyboard.press('Space');
+      await page.waitForSelector('#detail-content .list-row');
+      expect(await page.textContent('#detail-title')).toBe('My Evening Queue');
+
+      // 3. Library view: Albums (cover click, Enter key, Play isolation).
+      await page.click('#detail-back-btn');
+      await page.click('.subtab[data-lib="albums"]');
+      const libAlbumCard = page.locator('#library-results .card', { hasText: 'Test Patterns' });
+      await libAlbumCard.waitFor();
+
+      await libAlbumCard.getByRole('button', { name: 'Play', exact: true }).click();
+      await waitForCondition(() => fake.playRequests.length >= 4);
+      expect(await page.isVisible('#detail-section')).toBe(false);
+
+      await libAlbumCard.locator('.card-art').click();
+      await page.waitForSelector('#detail-content .list-row');
+      expect(await page.textContent('#detail-title')).toBe('Test Patterns');
+
+      await page.click('#detail-back-btn');
+      await libAlbumCard.locator('.card-open-trigger').focus();
+      await page.keyboard.press('Enter');
+      await page.waitForSelector('#detail-content .list-row');
+      expect(await page.textContent('#detail-title')).toBe('Test Patterns');
+    } finally {
+      await context.close();
+    }
+  });
+
+  it('keeps time and progress advancing after seeking in mini-player and fullscreen even without follow-up SDK events, preserves post-seek auto-advance, and stays paused when seeking while paused', async (ctx) => {
+    if (!browser) {
+      ctx.skip();
+      return;
+    }
+
+    const context = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+    const page = await context.newPage();
+    try {
+      await signIn(page);
+
+      const track1 = {
+        id: 'track-1',
+        uri: 'spotify:track:track-1',
+        type: 'track',
+        media_type: 'audio',
+        name: 'Midnight Signal',
+        artists: [{ name: 'The Oscillators' }],
+        album: { name: 'Test Patterns', uri: 'spotify:album:album-1', images: [] },
+      };
+      const track2 = {
+        id: 'track-2',
+        uri: 'spotify:track:track-2',
+        type: 'track',
+        media_type: 'audio',
+        name: 'Analog Drift',
+        artists: [{ name: 'The Oscillators' }],
+        album: { name: 'Test Patterns', uri: 'spotify:album:album-1', images: [] },
+      };
+
+      const emitState = (opts: {
+        paused: boolean;
+        position: number;
+        duration?: number;
+        previousTracks?: unknown[];
+      }) =>
+        page.evaluate(
+          ({ o, t1, t2 }) => {
+            (window as any).__fakeSpotifyPlayer.emit('player_state_changed', {
+              paused: o.paused,
+              position: o.position,
+              duration: o.duration ?? 215_000,
+              context: { uri: 'spotify:playlist:playlist-ok' },
+              track_window: {
+                current_track: t1,
+                next_tracks: [t2],
+                previous_tracks: o.previousTracks ?? [],
+              },
+            });
+          },
+          { o: opts, t1: track1, t2: track2 },
+        );
+
+      // Start playing Track 1 at 0:10.
+      await emitState({ paused: false, position: 10_000 });
+      expect(await page.textContent('#time-pos')).toBe('0:10');
+
+      // 1. Seek via mini-player slider (#seek-slider) to 2:00 (120_000ms) with pointerdown -> input -> pointerup -> change.
+      //    Fake-SDK intentionally emits NO player_state_changed after seek().
+      await page.evaluate(() => {
+        const slider = document.querySelector('#seek-slider') as HTMLInputElement;
+        slider.dispatchEvent(new Event('pointerdown', { bubbles: true }));
+        slider.value = '120000';
+        slider.dispatchEvent(new Event('input', { bubbles: true }));
+        slider.dispatchEvent(new Event('pointerup', { bubbles: true }));
+        slider.dispatchEvent(new Event('change', { bubbles: true }));
+      });
+
+      const seeksAfterMini = await page.evaluate(() => (window as any).__fakeSpotifySdkLog.seeks);
+      expect(seeksAfterMini).toEqual([120_000]);
+      expect(await page.textContent('#time-pos')).toBe('2:00');
+      expect(await page.textContent('#np-time-pos')).toBe('2:00');
+      expect(await page.inputValue('#np-seek-slider')).toBe('120000');
+
+      // Progress must keep ticking forward on both sliders and time displays without any SDK event.
+      await page.waitForFunction(
+        () => {
+          const miniTime = document.querySelector('#time-pos')?.textContent || '';
+          const npTime = document.querySelector('#np-time-pos')?.textContent || '';
+          const miniVal = Number((document.querySelector('#seek-slider') as HTMLInputElement)?.value || 0);
+          const npVal = Number((document.querySelector('#np-seek-slider') as HTMLInputElement)?.value || 0);
+          return miniTime !== '2:00' && npTime === miniTime && miniVal >= 121_000 && npVal >= 121_000;
+        },
+        undefined,
+        { timeout: 3000 },
+      );
+
+      // 2. Open fullscreen view and seek via #np-seek-slider simulating iOS Safari release WITHOUT a 'change' event.
+      await page.click('#now-playing-trigger');
+      await page.locator('#now-playing-dialog').waitFor({ state: 'visible' });
+
+      await page.evaluate(() => {
+        const slider = document.querySelector('#np-seek-slider') as HTMLInputElement;
+        slider.dispatchEvent(new Event('touchstart', { bubbles: true }));
+        slider.value = '150000';
+        slider.dispatchEvent(new Event('input', { bubbles: true }));
+        slider.dispatchEvent(new Event('touchend', { bubbles: true }));
+        // Deliberately do NOT dispatch 'change' to verify iOS Safari resilience.
+      });
+
+      const seeksAfterNp = await page.evaluate(() => (window as any).__fakeSpotifySdkLog.seeks);
+      expect(seeksAfterNp).toEqual([120_000, 150_000]);
+      expect(await page.textContent('#np-time-pos')).toBe('2:30');
+      expect(await page.textContent('#time-pos')).toBe('2:30');
+      expect(await page.inputValue('#seek-slider')).toBe('150000');
+
+      await page.waitForFunction(
+        () => {
+          const npTime = document.querySelector('#np-time-pos')?.textContent || '';
+          const miniTime = document.querySelector('#time-pos')?.textContent || '';
+          const npVal = Number((document.querySelector('#np-seek-slider') as HTMLInputElement)?.value || 0);
+          const miniVal = Number((document.querySelector('#seek-slider') as HTMLInputElement)?.value || 0);
+          return npTime !== '2:30' && miniTime === npTime && npVal >= 151_000 && miniVal >= 151_000;
+        },
+        undefined,
+        { timeout: 3000 },
+      );
+
+      // 3. Interrupted scrub (pointerdown -> pointercancel without pointerup/change) must NOT freeze progress.
+      const posBeforeCancel = Number(await page.inputValue('#np-seek-slider'));
+      await page.evaluate(() => {
+        const slider = document.querySelector('#np-seek-slider') as HTMLInputElement;
+        slider.dispatchEvent(new Event('pointerdown', { bubbles: true }));
+        slider.dispatchEvent(new Event('pointercancel', { bubbles: true }));
+      });
+      await page.waitForFunction(
+        (prev) => Number((document.querySelector('#np-seek-slider') as HTMLInputElement)?.value || 0) > prev + 400,
+        posBeforeCancel,
+        { timeout: 2500 },
+      );
+
+      // 4. Seek shortly before end (210_000ms) with NO intermediate SDK event, then track finishes -> auto-advance works.
+      await page.evaluate(() => {
+        const slider = document.querySelector('#np-seek-slider') as HTMLInputElement;
+        slider.value = '210000';
+        slider.dispatchEvent(new Event('input', { bubbles: true }));
+        slider.dispatchEvent(new Event('change', { bubbles: true }));
+      });
+      await emitState({ paused: true, position: 0, previousTracks: [track1] });
+      await page.waitForFunction(() => (window as any).__fakeSpotifySdkLog.nexts >= 1, undefined, {
+        timeout: 2000,
+      });
+
+      // 5. Seek while paused: updates position on both sliders, starts nothing, and does NOT tick forward.
+      await emitState({ paused: true, position: 30_000 });
+      const logBeforePausedSeek = await page.evaluate(() => ({
+        resumes: (window as any).__fakeSpotifySdkLog.resumes,
+        toggles: (window as any).__fakeSpotifySdkLog.toggles,
+        nexts: (window as any).__fakeSpotifySdkLog.nexts,
+      }));
+      await page.evaluate(() => {
+        const slider = document.querySelector('#np-seek-slider') as HTMLInputElement;
+        slider.value = '90000';
+        slider.dispatchEvent(new Event('input', { bubbles: true }));
+        slider.dispatchEvent(new Event('change', { bubbles: true }));
+      });
+      expect(await page.textContent('#np-time-pos')).toBe('1:30');
+      expect(await page.textContent('#time-pos')).toBe('1:30');
+
+      await page.waitForTimeout(1200);
+      expect(await page.textContent('#np-time-pos')).toBe('1:30');
+      expect(await page.textContent('#time-pos')).toBe('1:30');
+      expect(await page.inputValue('#np-seek-slider')).toBe('90000');
+      expect(await page.inputValue('#seek-slider')).toBe('90000');
+
+      const logAfterPausedSeek = await page.evaluate(() => ({
+        resumes: (window as any).__fakeSpotifySdkLog.resumes,
+        toggles: (window as any).__fakeSpotifySdkLog.toggles,
+        nexts: (window as any).__fakeSpotifySdkLog.nexts,
+      }));
+      expect(logAfterPausedSeek).toEqual(logBeforePausedSeek);
     } finally {
       await context.close();
     }

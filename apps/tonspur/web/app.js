@@ -10,6 +10,7 @@ import {
   startLogin,
 } from './pkce.js';
 import {
+  computePlaybackPosition,
   createPlayerController,
   resolveNextAdvanceAction,
   syncContextQueue,
@@ -96,6 +97,174 @@ let isNowPlayingOpen = false;
 let nowPlayingHistoryPushed = false;
 let previousFocusEl = null;
 let currentPlayingTrack = null;
+
+const PROGRESS_TICK_MS = 250;
+const playbackClock = {
+  hasTrack: false,
+  paused: true,
+  durationMs: 0,
+  basePositionMs: 0,
+  baseTimestampMs: 0,
+  timerId: null,
+  activeScrubSlider: null,
+};
+
+function stopProgressTimer() {
+  if (playbackClock.timerId !== null) {
+    clearInterval(playbackClock.timerId);
+    playbackClock.timerId = null;
+  }
+}
+
+function resetPlaybackClock() {
+  stopProgressTimer();
+  playbackClock.hasTrack = false;
+  playbackClock.paused = true;
+  playbackClock.durationMs = 0;
+  playbackClock.basePositionMs = 0;
+  playbackClock.baseTimestampMs = 0;
+  playbackClock.activeScrubSlider = null;
+  currentDurationMs = 0;
+}
+
+function renderProgress(positionMs, durationMs = playbackClock.durationMs, { skipSlider = null } = {}) {
+  const safeDuration = Math.max(0, Number(durationMs) || 0);
+  const clampedPos =
+    safeDuration > 0
+      ? Math.max(0, Math.min(Number(positionMs) || 0, safeDuration))
+      : Math.max(0, Number(positionMs) || 0);
+  const posFormatted = formatMs(clampedPos);
+  const durFormatted = formatMs(safeDuration);
+  const sliderMax = String(safeDuration || 100);
+  const sliderVal = String(Math.min(Math.round(clampedPos), safeDuration || 100));
+
+  els.timePos.textContent = posFormatted;
+  els.timeDur.textContent = durFormatted;
+  els.npTimePos.textContent = posFormatted;
+  els.npTimeDur.textContent = durFormatted;
+
+  for (const slider of [els.seekSlider, els.npSeekSlider]) {
+    if (!slider) continue;
+    slider.max = sliderMax;
+    if (slider !== skipSlider) {
+      slider.value = sliderVal;
+    }
+  }
+}
+
+function tickProgress() {
+  if (!playbackClock.hasTrack || playbackClock.paused) {
+    stopProgressTimer();
+    return;
+  }
+  if (playbackClock.activeScrubSlider) return;
+  const pos = computePlaybackPosition(playbackClock);
+  renderProgress(pos);
+  if (playbackClock.durationMs > 0 && pos >= playbackClock.durationMs) {
+    stopProgressTimer();
+  }
+}
+
+function syncProgressTimer() {
+  if (!playbackClock.hasTrack || playbackClock.paused || playbackClock.activeScrubSlider) {
+    stopProgressTimer();
+    return;
+  }
+  if (playbackClock.durationMs > 0 && computePlaybackPosition(playbackClock) >= playbackClock.durationMs) {
+    stopProgressTimer();
+    return;
+  }
+  if (playbackClock.timerId === null) {
+    playbackClock.timerId = setInterval(tickProgress, PROGRESS_TICK_MS);
+  }
+}
+
+function commitSeek(targetPositionMs) {
+  const safeDuration = Math.max(0, playbackClock.durationMs || currentDurationMs || 0);
+  const rawPos = Number(targetPositionMs);
+  const clampedPos = Number.isFinite(rawPos)
+    ? Math.max(0, safeDuration > 0 ? Math.min(rawPos, safeDuration) : rawPos)
+    : 0;
+
+  if (playbackClock.hasTrack) {
+    playbackClock.basePositionMs = clampedPos;
+    playbackClock.baseTimestampMs = Date.now();
+  }
+  renderProgress(clampedPos, safeDuration);
+  syncProgressTimer();
+  playerCtrl?.seek(clampedPos);
+}
+
+function bindSeekSlider(slider) {
+  if (!slider) return;
+  let pendingSeekCommit = false;
+  let lastReleaseCommit = null;
+
+  const beginScrub = () => {
+    if (playbackClock.activeScrubSlider === slider) return;
+    playbackClock.activeScrubSlider = slider;
+    pendingSeekCommit = false;
+    lastReleaseCommit = null;
+    syncProgressTimer();
+  };
+
+  const endScrub = ({ commitIfPending = false } = {}) => {
+    if (playbackClock.activeScrubSlider !== slider) return;
+    playbackClock.activeScrubSlider = null;
+    if (commitIfPending && pendingSeekCommit) {
+      pendingSeekCommit = false;
+      const val = Number(slider.value);
+      lastReleaseCommit = { value: val, at: Date.now() };
+      commitSeek(val);
+      return;
+    }
+    pendingSeekCommit = false;
+    renderProgress(computePlaybackPosition(playbackClock));
+    syncProgressTimer();
+  };
+
+  slider.addEventListener('pointerdown', beginScrub);
+  slider.addEventListener('touchstart', beginScrub, { passive: true });
+
+  slider.addEventListener('input', () => {
+    const previewPos = Number(slider.value);
+    if (playbackClock.activeScrubSlider === slider) {
+      pendingSeekCommit = true;
+    }
+    renderProgress(previewPos, playbackClock.durationMs, { skipSlider: slider });
+  });
+
+  slider.addEventListener('change', () => {
+    const val = Number(slider.value);
+    pendingSeekCommit = false;
+    playbackClock.activeScrubSlider = null;
+    if (
+      lastReleaseCommit &&
+      lastReleaseCommit.value === val &&
+      Date.now() - lastReleaseCommit.at < 250
+    ) {
+      lastReleaseCommit = null;
+      syncProgressTimer();
+      return;
+    }
+    lastReleaseCommit = null;
+    commitSeek(val);
+  });
+
+  const commitOnRelease = () => endScrub({ commitIfPending: true });
+  const cancelScrub = () => endScrub({ commitIfPending: false });
+
+  slider.addEventListener('pointerup', commitOnRelease);
+  slider.addEventListener('pointercancel', cancelScrub);
+  slider.addEventListener('touchend', commitOnRelease, { passive: true });
+  slider.addEventListener('touchcancel', cancelScrub, { passive: true });
+  slider.addEventListener('blur', cancelScrub);
+  window.addEventListener('pointerup', commitOnRelease);
+  window.addEventListener('pointercancel', cancelScrub);
+  window.addEventListener('touchend', commitOnRelease, { passive: true });
+  window.addEventListener('touchcancel', cancelScrub, { passive: true });
+  window.addEventListener('blur', cancelScrub);
+}
 
 function showNotice(message, kind = 'error', testId = '') {
   const existing = testId ? els.notices.querySelector(`[data-testid="${testId}"]`) : null;
@@ -299,6 +468,11 @@ function openNowPlayingView() {
 function closeNowPlayingView({ fromPopstate = false, restoreFocus = true } = {}) {
   if (!isNowPlayingOpen) return;
   playlistMgr.closeSheet({ restoreFocus: false });
+  if (playbackClock.activeScrubSlider === els.npSeekSlider) {
+    playbackClock.activeScrubSlider = null;
+    renderProgress(computePlaybackPosition(playbackClock));
+    syncProgressTimer();
+  }
   isNowPlayingOpen = false;
   els.nowPlayingDialog.hidden = true;
   els.nowPlayingTrigger.setAttribute('aria-expanded', 'false');
@@ -465,11 +639,27 @@ function renderCardGrid(items, { getSubtitle, onOpen, onPlay, getExtraAction }) 
     card.className = 'card';
 
     const artUrl = firstImageUrl(item.images);
-    if (artUrl) card.appendChild(createArtImg(artUrl, item.name, 'card-art'));
+    if (onOpen) {
+      const trigger = document.createElement('button');
+      trigger.type = 'button';
+      trigger.className = 'card-open-trigger';
+      if (artUrl) trigger.appendChild(createArtImg(artUrl, '', 'card-art'));
 
-    const title = document.createElement('div');
-    title.className = 'card-title';
-    title.textContent = item.name;
+      const title = document.createElement('span');
+      title.className = 'card-title';
+      title.textContent = item.name;
+      trigger.appendChild(title);
+      trigger.addEventListener('click', () => onOpen(item));
+      card.appendChild(trigger);
+    } else {
+      if (artUrl) card.appendChild(createArtImg(artUrl, item.name, 'card-art'));
+
+      const title = document.createElement('div');
+      title.className = 'card-title';
+      title.textContent = item.name;
+      card.appendChild(title);
+    }
+
     const sub = document.createElement('div');
     sub.className = 'card-sub';
     sub.textContent = getSubtitle(item);
@@ -500,7 +690,7 @@ function renderCardGrid(items, { getSubtitle, onOpen, onPlay, getExtraAction }) 
       if (extraBtn) actions.appendChild(extraBtn);
     }
 
-    card.append(title, sub, actions);
+    card.append(sub, actions);
     grid.appendChild(card);
   }
 
@@ -736,6 +926,12 @@ function setNowPlayingAddableTrack(track) {
 
 function updateNowPlaying(state) {
   if (!state || state.blocked) {
+    stopProgressTimer();
+    playbackClock.hasTrack = false;
+    playbackClock.paused = true;
+    playbackClock.activeScrubSlider = null;
+    playbackClock.basePositionMs = 0;
+    playbackClock.durationMs = 0;
     setPlayPause(true);
     setNowPlayingAddableTrack(null);
     els.nowAlbum.hidden = true;
@@ -755,6 +951,10 @@ function updateNowPlaying(state) {
 
   const track = state.track_window?.current_track;
   if (!track) {
+    stopProgressTimer();
+    playbackClock.hasTrack = false;
+    playbackClock.paused = true;
+    playbackClock.activeScrubSlider = null;
     setNowPlayingAddableTrack(null);
     return;
   }
@@ -816,25 +1016,33 @@ function updateNowPlaying(state) {
   setPlayPause(state.paused);
   currentDurationMs = Number(state.duration || track.duration_ms || 0);
   const positionMs = Number(state.position || 0);
-  const posFormatted = formatMs(positionMs);
-  const durFormatted = formatMs(currentDurationMs);
-  const sliderMax = String(currentDurationMs || 100);
-  const sliderVal = String(Math.min(positionMs, currentDurationMs || 100));
 
-  els.timePos.textContent = posFormatted;
-  els.timeDur.textContent = durFormatted;
-  els.seekSlider.max = sliderMax;
-  els.seekSlider.value = sliderVal;
+  playbackClock.hasTrack = true;
+  playbackClock.paused = Boolean(state.paused);
+  playbackClock.durationMs = currentDurationMs;
+  playbackClock.basePositionMs =
+    currentDurationMs > 0
+      ? Math.max(0, Math.min(positionMs, currentDurationMs))
+      : Math.max(0, positionMs);
+  playbackClock.baseTimestampMs = Date.now();
 
-  els.npTimePos.textContent = posFormatted;
-  els.npTimeDur.textContent = durFormatted;
-  els.npSeekSlider.max = sliderMax;
-  els.npSeekSlider.value = sliderVal;
+  if (playbackClock.activeScrubSlider) {
+    const durFormatted = formatMs(currentDurationMs);
+    const sliderMax = String(currentDurationMs || 100);
+    els.timeDur.textContent = durFormatted;
+    els.npTimeDur.textContent = durFormatted;
+    els.seekSlider.max = sliderMax;
+    els.npSeekSlider.max = sliderMax;
+  } else {
+    renderProgress(playbackClock.basePositionMs, currentDurationMs);
+  }
+  syncProgressTimer();
 }
 
 function showSignedOut() {
   closeNowPlayingView({ restoreFocus: false });
   playlistMgr.closeSheet({ restoreFocus: false });
+  resetPlaybackClock();
   setNowPlayingAddableTrack(null);
   currentUser = null;
   currentDetailPlaylistId = null;
@@ -889,6 +1097,8 @@ async function enterSignedInApp() {
     },
     onNotReady: () => {
       lastTransferredDeviceId = null;
+      playbackClock.paused = true;
+      stopProgressTimer();
       setDeviceStatus('Player offline', true);
     },
     onStateChange: (state) => {
@@ -1029,20 +1239,15 @@ function bindEvents() {
   els.playPauseBtn.addEventListener('click', () => playerCtrl?.togglePlay());
   els.prevBtn.addEventListener('click', () => playerCtrl?.previousTrack());
   els.nextBtn.addEventListener('click', () => playerCtrl?.nextTrack());
-  els.seekSlider.addEventListener('change', () => {
-    playerCtrl?.seek(Number(els.seekSlider.value));
-  });
+  bindSeekSlider(els.seekSlider);
 
   els.npPlayPauseBtn.addEventListener('click', () => playerCtrl?.togglePlay());
   els.npPrevBtn.addEventListener('click', () => playerCtrl?.previousTrack());
   els.npNextBtn.addEventListener('click', () => playerCtrl?.nextTrack());
-  els.npSeekSlider.addEventListener('input', () => {
-    const pos = formatMs(Number(els.npSeekSlider.value));
-    els.npTimePos.textContent = pos;
-    els.timePos.textContent = pos;
-  });
-  els.npSeekSlider.addEventListener('change', () => {
-    playerCtrl?.seek(Number(els.npSeekSlider.value));
+  bindSeekSlider(els.npSeekSlider);
+
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden) tickProgress();
   });
 }
 
