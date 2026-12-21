@@ -20,6 +20,7 @@ and deploys onto the homelab k3s cluster.
 | [opencode](./apps/opencode/) | opencode v2 (upstream release), persistent with its own config dir, behind OAuth, on homelab k8s |
 | [opencode-router](./apps/opencode-router/) | opencode-router deployment — per-user isolated OpenCode instances on homelab k8s |
 | [soundtouch](./apps/soundtouch/) | soundtouch deployment — AfterTouch (Bose SoundTouch cloud replacement), unprivileged and LAN-only via node ports, on homelab k8s |
+| [tonspur](./apps/tonspur/) | tonspur deployment — audio-only Spotify web player (PKCE + Web Playback SDK), served from nginx-unprivileged, on homelab k8s |
 | [wiki](./apps/wiki/) | wiki deployment — static wiki site synced from a private git repo, protected by OAuth, on homelab k8s |
 | [zitadel](./apps/zitadel/) | Zitadel v4 identity provider with PostgreSQL on homelab k3s |
 <!-- apps:end -->

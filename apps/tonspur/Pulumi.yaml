@@ -1,0 +1,14 @@
+name: tonspur
+description: tonspur deployment — audio-only Spotify web player (PKCE + Web Playback SDK), served from nginx-unprivileged, on homelab k8s
+runtime:
+  name: nodejs
+  options:
+    typescript: true
+main: src/
+
+config:
+  # All values use the "tonspur:" namespace prefix (matching pulumi.Config("tonspur") in src/index.ts).
+  tonspur:homelabStack:
+    type: string
+  tonspur:spotifyClientId:
+    type: string
