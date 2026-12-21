@@ -12,6 +12,8 @@ export const SCOPES = [
   'user-read-playback-position',
   'playlist-read-private',
   'playlist-read-collaborative',
+  'playlist-modify-private',
+  'playlist-modify-public',
 ].join(' ');
 
 const SESSION_KEY = 'tonspur_session';

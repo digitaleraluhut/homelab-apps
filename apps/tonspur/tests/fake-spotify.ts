@@ -19,6 +19,14 @@ export interface TokenExchangeRecord {
   verifierVerified: boolean;
 }
 
+export interface PlaylistMutationRecord {
+  action: 'create' | 'delete' | 'add' | 'remove';
+  playlistId?: string;
+  uris?: string[];
+  snapshotId?: string;
+  body?: Record<string, unknown>;
+}
+
 export interface FakeSpotifyServer {
   baseUrl: string;
   accountsBase: string;
@@ -28,8 +36,10 @@ export interface FakeSpotifyServer {
   transferRequests: Array<{ device_ids: string[]; play: boolean }>;
   searchRequests: SearchRecord[];
   tokenExchanges: TokenExchangeRecord[];
+  playlistMutations: PlaylistMutationRecord[];
   refreshCount: number;
   forceNextUnauthorized: boolean;
+  forceNextPlaylistForbidden: boolean;
   reset(): void;
   close(): Promise<void>;
 }
@@ -190,11 +200,32 @@ export async function startFakeSpotify(): Promise<FakeSpotifyServer> {
     transferRequests: [] as Array<{ device_ids: string[]; play: boolean }>,
     searchRequests: [] as SearchRecord[],
     tokenExchanges: [] as TokenExchangeRecord[],
+    playlistMutations: [] as PlaylistMutationRecord[],
     refreshCount: 0,
     forceNextUnauthorized: false,
+    forceNextPlaylistForbidden: false,
   };
 
+  interface StoredPlaylist {
+    id: string;
+    uri: string;
+    type: 'playlist';
+    name: string;
+    public: boolean;
+    collaborative: boolean;
+    description: string;
+    snapshot_id: string;
+    owner: { id: string; display_name: string };
+    images: Array<{ url: string; width: number; height: number }>;
+    external_urls: { spotify: string };
+    items: Array<Record<string, unknown>>;
+    forbidden?: boolean;
+  }
+
   let baseUrl = '';
+  let playlistsStore = new Map<string, StoredPlaylist>();
+  let playlistSeq = 1;
+  let snapshotSeq = 1;
 
   function fixtures() {
     const img = (name: string) => [
@@ -290,12 +321,28 @@ export async function startFakeSpotify(): Promise<FakeSpotifyServer> {
       external_urls: { spotify: 'https://open.spotify.com/track/track-1' },
     };
 
+    const track2 = {
+      id: 'track-2',
+      uri: 'spotify:track:track-2',
+      type: 'track',
+      name: 'Analog Drift',
+      duration_ms: 198_000,
+      is_local: false,
+      artists: [{ id: 'artist-1', name: 'The Oscillators' }],
+      album,
+      external_urls: { spotify: 'https://open.spotify.com/track/track-2' },
+    };
+
     const playlistForbidden = {
       id: 'playlist-403',
       uri: 'spotify:playlist:playlist-403',
-      type: 'playlist',
+      type: 'playlist' as const,
       name: 'Editorial Mix',
-      owner: { display_name: 'Spotify' },
+      public: true,
+      collaborative: false,
+      description: 'Editorial playlist',
+      snapshot_id: 'snap-403',
+      owner: { id: 'spotify', display_name: 'Spotify' },
       images: img('playlist-403'),
       external_urls: { spotify: 'https://open.spotify.com/playlist/playlist-403' },
     };
@@ -303,11 +350,29 @@ export async function startFakeSpotify(): Promise<FakeSpotifyServer> {
     const playlistAllowed = {
       id: 'playlist-ok',
       uri: 'spotify:playlist:playlist-ok',
-      type: 'playlist',
+      type: 'playlist' as const,
       name: 'My Evening Queue',
-      owner: { display_name: 'Test Listener' },
+      public: false,
+      collaborative: false,
+      description: 'Own private playlist',
+      snapshot_id: 'snap-ok-1',
+      owner: { id: 'user-1', display_name: 'Test Listener' },
       images: img('playlist-ok'),
       external_urls: { spotify: 'https://open.spotify.com/playlist/playlist-ok' },
+    };
+
+    const playlistForeign = {
+      id: 'playlist-foreign',
+      uri: 'spotify:playlist:playlist-foreign',
+      type: 'playlist' as const,
+      name: 'Shared Chill',
+      public: true,
+      collaborative: false,
+      description: 'Another user playlist',
+      snapshot_id: 'snap-foreign-1',
+      owner: { id: 'friend-1', display_name: 'Friend' },
+      images: img('playlist-foreign'),
+      external_urls: { spotify: 'https://open.spotify.com/playlist/playlist-foreign' },
     };
 
     return {
@@ -318,9 +383,46 @@ export async function startFakeSpotify(): Promise<FakeSpotifyServer> {
       videoEpisode,
       album,
       track,
+      track2,
       playlistForbidden,
       playlistAllowed,
+      playlistForeign,
     };
+  }
+
+  function initPlaylistsStore(): void {
+    const f = fixtures();
+    playlistsStore = new Map<string, StoredPlaylist>([
+      [
+        f.playlistAllowed.id,
+        {
+          ...f.playlistAllowed,
+          items: [f.track, f.track2, f.audioEpisode, f.videoEpisode],
+        },
+      ],
+      [
+        f.playlistForeign.id,
+        {
+          ...f.playlistForeign,
+          items: [f.track],
+        },
+      ],
+      [
+        f.playlistForbidden.id,
+        {
+          ...f.playlistForbidden,
+          items: [],
+          forbidden: true,
+        },
+      ],
+    ]);
+    playlistSeq = 1;
+    snapshotSeq = 1;
+  }
+
+  function serializePlaylist(pl: StoredPlaylist): Record<string, unknown> {
+    const { items: _items, forbidden: _forbidden, ...rest } = pl;
+    return rest;
   }
 
   function extractBearer(req: http.IncomingMessage): string | null {
@@ -508,9 +610,9 @@ export async function startFakeSpotify(): Promise<FakeSpotifyServer> {
           return;
         }
         sendJson(res, 200, {
-          tracks: { items: [f.track] },
+          tracks: { items: [f.track, f.track2] },
           albums: { items: [f.album] },
-          playlists: { items: [f.playlistAllowed, f.playlistForbidden] },
+          playlists: { items: [...playlistsStore.values()].map(serializePlaylist) },
           // Deliberately return audio, video, and mixed shows so the client must filter fail-closed.
           shows: { items: [f.audioShow, f.videoShow, f.mixedShow] },
         });
@@ -518,7 +620,7 @@ export async function startFakeSpotify(): Promise<FakeSpotifyServer> {
       }
 
       if (req.method === 'GET' && pathname === '/v1/me/tracks') {
-        sendJson(res, 200, { items: [{ track: f.track }] });
+        sendJson(res, 200, { items: [{ track: f.track }, { track: f.track2 }] });
         return;
       }
 
@@ -528,7 +630,61 @@ export async function startFakeSpotify(): Promise<FakeSpotifyServer> {
       }
 
       if (req.method === 'GET' && pathname === '/v1/me/playlists') {
-        sendJson(res, 200, { items: [f.playlistAllowed, f.playlistForbidden] });
+        sendJson(res, 200, { items: [...playlistsStore.values()].map(serializePlaylist) });
+        return;
+      }
+
+      if (req.method === 'POST' && pathname === '/v1/me/playlists') {
+        if (state.forceNextPlaylistForbidden) {
+          state.forceNextPlaylistForbidden = false;
+          sendJson(res, 403, { error: { status: 403, message: 'Insufficient client scope' } });
+          return;
+        }
+        const body = JSON.parse((await readBody(req)) || '{}');
+        const id = `playlist-created-${playlistSeq++}`;
+        const created: StoredPlaylist = {
+          id,
+          uri: `spotify:playlist:${id}`,
+          type: 'playlist',
+          name: String(body.name || 'Untitled'),
+          public: Boolean(body.public),
+          collaborative: Boolean(body.collaborative),
+          description: String(body.description || ''),
+          snapshot_id: `snap-created-${snapshotSeq++}`,
+          owner: { id: 'user-1', display_name: 'Test Listener' },
+          images: [{ url: `${baseUrl}/art/${id}.svg`, width: 300, height: 300 }],
+          external_urls: { spotify: `https://open.spotify.com/playlist/${id}` },
+          items: [],
+        };
+        playlistsStore.set(id, created);
+        state.playlistMutations.push({ action: 'create', playlistId: id, body });
+        sendJson(res, 201, serializePlaylist(created));
+        return;
+      }
+
+      if (req.method === 'DELETE' && pathname === '/v1/me/library') {
+        if (state.forceNextPlaylistForbidden) {
+          state.forceNextPlaylistForbidden = false;
+          sendJson(res, 403, { error: { status: 403, message: 'Insufficient client scope' } });
+          return;
+        }
+        const urisParam = url.searchParams.get('uris') || '';
+        const uris = urisParam
+          .split(',')
+          .map((u) => u.trim())
+          .filter(Boolean);
+        for (const uri of uris) {
+          if (uri.startsWith('spotify:playlist:')) {
+            playlistsStore.delete(uri.slice('spotify:playlist:'.length));
+          }
+        }
+        state.playlistMutations.push({ action: 'delete', uris });
+        res.writeHead(200, {
+          'Access-Control-Allow-Origin': '*',
+          'Access-Control-Allow-Headers': 'Authorization, Content-Type',
+          'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE, OPTIONS',
+        });
+        res.end();
         return;
       }
 
@@ -572,27 +728,80 @@ export async function startFakeSpotify(): Promise<FakeSpotifyServer> {
       }
 
       if (req.method === 'GET' && pathname === '/v1/albums/album-1/tracks') {
-        sendJson(res, 200, { items: [f.track] });
+        sendJson(res, 200, { items: [f.track, f.track2] });
         return;
       }
 
-      if (req.method === 'GET' && pathname === '/v1/playlists/playlist-403') {
-        sendJson(res, 200, f.playlistForbidden);
-        return;
+      const playlistItemsMatch = pathname.match(/^\/v1\/playlists\/([^/]+)\/items$/);
+      if (playlistItemsMatch) {
+        const plId = decodeURIComponent(playlistItemsMatch[1]);
+        const pl = playlistsStore.get(plId);
+        if (!pl) {
+          sendJson(res, 404, { error: { status: 404, message: 'Playlist not found' } });
+          return;
+        }
+        if (req.method === 'GET') {
+          if (pl.forbidden) {
+            sendJson(res, 403, { error: { status: 403, message: 'Forbidden' } });
+            return;
+          }
+          sendJson(res, 200, { items: pl.items.map((item) => ({ item })) });
+          return;
+        }
+        if (req.method === 'POST') {
+          if (state.forceNextPlaylistForbidden) {
+            state.forceNextPlaylistForbidden = false;
+            sendJson(res, 403, { error: { status: 403, message: 'Insufficient client scope' } });
+            return;
+          }
+          const body = JSON.parse((await readBody(req)) || '{}');
+          const uris: string[] = Array.isArray(body.uris) ? body.uris : [];
+          const catalog = new Map<string, Record<string, unknown>>([
+            [f.track.uri, f.track],
+            [f.track2.uri, f.track2],
+          ]);
+          for (const uri of uris) {
+            const match = catalog.get(uri);
+            if (match) pl.items.push(match);
+          }
+          pl.snapshot_id = `snap-${pl.id}-${++snapshotSeq}`;
+          state.playlistMutations.push({ action: 'add', playlistId: pl.id, uris, body });
+          sendJson(res, 201, { snapshot_id: pl.snapshot_id });
+          return;
+        }
+        if (req.method === 'DELETE') {
+          if (state.forceNextPlaylistForbidden) {
+            state.forceNextPlaylistForbidden = false;
+            sendJson(res, 403, { error: { status: 403, message: 'Insufficient client scope' } });
+            return;
+          }
+          const body = JSON.parse((await readBody(req)) || '{}');
+          const removeUris = new Set<string>(
+            Array.isArray(body.items) ? body.items.map((x: { uri?: string }) => String(x?.uri || '')) : [],
+          );
+          pl.items = pl.items.filter((item) => !removeUris.has(String(item.uri || '')));
+          pl.snapshot_id = `snap-${pl.id}-${++snapshotSeq}`;
+          state.playlistMutations.push({
+            action: 'remove',
+            playlistId: pl.id,
+            uris: [...removeUris],
+            snapshotId: typeof body.snapshot_id === 'string' ? body.snapshot_id : undefined,
+            body,
+          });
+          sendJson(res, 200, { snapshot_id: pl.snapshot_id });
+          return;
+        }
       }
 
-      if (req.method === 'GET' && pathname === '/v1/playlists/playlist-403/items') {
-        sendJson(res, 403, { error: { status: 403, message: 'Forbidden' } });
-        return;
-      }
-
-      if (req.method === 'GET' && pathname === '/v1/playlists/playlist-ok') {
-        sendJson(res, 200, f.playlistAllowed);
-        return;
-      }
-
-      if (req.method === 'GET' && pathname === '/v1/playlists/playlist-ok/items') {
-        sendJson(res, 200, { items: [{ item: f.track }, { item: f.audioEpisode }, { item: f.videoEpisode }] });
+      const playlistMatch = pathname.match(/^\/v1\/playlists\/([^/]+)$/);
+      if (req.method === 'GET' && playlistMatch) {
+        const plId = decodeURIComponent(playlistMatch[1]);
+        const pl = playlistsStore.get(plId);
+        if (!pl) {
+          sendJson(res, 404, { error: { status: 404, message: 'Playlist not found' } });
+          return;
+        }
+        sendJson(res, 200, serializePlaylist(pl));
         return;
       }
 
@@ -626,6 +835,7 @@ export async function startFakeSpotify(): Promise<FakeSpotifyServer> {
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
   const { port } = server.address() as AddressInfo;
   baseUrl = `http://127.0.0.1:${port}`;
+  initPlaylistsStore();
 
   return {
     baseUrl,
@@ -644,6 +854,9 @@ export async function startFakeSpotify(): Promise<FakeSpotifyServer> {
     get tokenExchanges() {
       return state.tokenExchanges;
     },
+    get playlistMutations() {
+      return state.playlistMutations;
+    },
     get refreshCount() {
       return state.refreshCount;
     },
@@ -653,6 +866,12 @@ export async function startFakeSpotify(): Promise<FakeSpotifyServer> {
     set forceNextUnauthorized(v: boolean) {
       state.forceNextUnauthorized = v;
     },
+    get forceNextPlaylistForbidden() {
+      return state.forceNextPlaylistForbidden;
+    },
+    set forceNextPlaylistForbidden(v: boolean) {
+      state.forceNextPlaylistForbidden = v;
+    },
     reset() {
       pendingCodes.clear();
       validAccessTokens.clear();
@@ -661,8 +880,11 @@ export async function startFakeSpotify(): Promise<FakeSpotifyServer> {
       state.transferRequests = [];
       state.searchRequests = [];
       state.tokenExchanges = [];
+      state.playlistMutations = [];
       state.refreshCount = 0;
       state.forceNextUnauthorized = false;
+      state.forceNextPlaylistForbidden = false;
+      initPlaylistsStore();
     },
     close() {
       return new Promise<void>((resolve, reject) => server.close((err) => (err ? reject(err) : resolve())));
