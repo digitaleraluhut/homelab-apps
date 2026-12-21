@@ -121,3 +121,42 @@ export function startPlayback(config, deviceId, payload) {
     body: JSON.stringify(payload),
   });
 }
+
+// Playlist management (2026 Web API endpoints: /me/playlists, /playlists/{id}/items, /me/library).
+
+export function createPlaylist(config, { name, isPublic = false, description } = {}) {
+  const payload = { name, public: Boolean(isPublic) };
+  if (description) payload.description = description;
+  return apiRequest(config, '/me/playlists', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export function deletePlaylist(config, playlistUriOrId) {
+  const uri = String(playlistUriOrId).startsWith('spotify:playlist:')
+    ? String(playlistUriOrId)
+    : `spotify:playlist:${playlistUriOrId}`;
+  const params = new URLSearchParams({ uris: uri });
+  return apiRequest(config, `/me/library?${params.toString()}`, {
+    method: 'DELETE',
+  });
+}
+
+export function addItemsToPlaylist(config, playlistId, uris) {
+  return apiRequest(config, `/playlists/${encodeURIComponent(playlistId)}/items`, {
+    method: 'POST',
+    body: JSON.stringify({ uris }),
+  });
+}
+
+export function removePlaylistItems(config, playlistId, uris, snapshotId = '') {
+  const payload = {
+    items: uris.map((uri) => ({ uri })),
+  };
+  if (snapshotId) payload.snapshot_id = snapshotId;
+  return apiRequest(config, `/playlists/${encodeURIComponent(playlistId)}/items`, {
+    method: 'DELETE',
+    body: JSON.stringify(payload),
+  });
+}

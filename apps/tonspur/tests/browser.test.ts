@@ -306,7 +306,7 @@ describe('tonspur browser contract tests', () => {
       await page.click('#search-btn');
       const trackRow = page.locator('#search-results .list-row', { hasText: 'Midnight Signal' });
       await trackRow.waitFor();
-      await trackRow.getByRole('button', { name: 'Play' }).click();
+      await trackRow.getByRole('button', { name: 'Play', exact: true }).click();
 
       await waitForCondition(() => fake.playRequests.length >= 1);
       expect(fake.playRequests).toHaveLength(1);
@@ -687,6 +687,216 @@ describe('tonspur browser contract tests', () => {
       await dialog.waitFor({ state: 'hidden' });
       await page.waitForFunction(() => document.querySelector('#detail-title')?.textContent === 'Test Patterns');
       expect(await page.isVisible('#detail-section')).toBe(true);
+    } finally {
+      await context.close();
+    }
+  });
+
+  for (const viewport of [
+    { label: 'mobile 390x844', width: 390, height: 844 },
+    { label: 'desktop 1280x800', width: 1280, height: 800 },
+  ]) {
+    it(`manages own playlists end-to-end (create, add, remove, delete) at ${viewport.label}`, async (ctx) => {
+      if (!browser) {
+        ctx.skip();
+        return;
+      }
+
+      const context = await browser.newContext({
+        viewport: { width: viewport.width, height: viewport.height },
+      });
+      const page = await context.newPage();
+      const assertNoHorizontalOverflow = async () => {
+        const { scrollWidth, clientWidth } = await page.evaluate(() => ({
+          scrollWidth: document.documentElement.scrollWidth,
+          clientWidth: document.documentElement.clientWidth,
+        }));
+        expect(scrollWidth).toBeLessThanOrEqual(clientWidth);
+      };
+
+      try {
+        await signIn(page);
+
+        // 1. Open Library -> Playlists and verify edit controls only appear on own playlists.
+        await page.click('#tab-library');
+        await page.click('.subtab[data-lib="playlists"]');
+        await page.waitForSelector('[data-testid="new-playlist-btn"]');
+
+        const ownCard = page.locator('#library-results .card', { hasText: 'My Evening Queue' });
+        const foreignCard = page.locator('#library-results .card', { hasText: 'Shared Chill' });
+        const forbiddenCard = page.locator('#library-results .card', { hasText: 'Editorial Mix' });
+        await ownCard.waitFor();
+        await assertNoHorizontalOverflow();
+        expect(await ownCard.locator('[data-testid="card-delete-playlist-btn"]').count()).toBe(1);
+        expect(await foreignCard.locator('[data-testid="card-delete-playlist-btn"]').count()).toBe(0);
+        expect(await forbiddenCard.locator('[data-testid="card-delete-playlist-btn"]').count()).toBe(0);
+
+        // 2. Create a new playlist (default private).
+        await page.click('[data-testid="new-playlist-btn"]');
+        await page.waitForSelector('[data-testid="create-playlist-dialog"]');
+        expect(await page.isChecked('[data-testid="playlist-public-checkbox"]')).toBe(false);
+        await page.fill('[data-testid="playlist-name-input"]', 'Nachtfahrt');
+        await page.click('[data-testid="playlist-create-submit"]');
+
+        const createdCard = page.locator('#library-results .card', { hasText: 'Nachtfahrt' });
+        await createdCard.waitFor();
+        expect(fake.playlistMutations.at(-1)).toMatchObject({
+          action: 'create',
+          body: { name: 'Nachtfahrt', public: false },
+        });
+
+        // 3. Add a track from Search to the newly created playlist via the '+' menu.
+        await page.fill('#search-input', 'Midnight');
+        await page.click('#search-btn');
+        await page.waitForSelector('#search-results .list-row');
+        const trackRow = page.locator('#search-results .list-row', { hasText: 'Midnight Signal' });
+        await trackRow.locator('[data-testid="add-to-playlist-btn"]').click();
+
+        const menu = page.locator('[data-testid="add-to-playlist-menu"]');
+        await menu.waitFor();
+        await menu.locator('[data-testid="menu-playlist-item"]', { hasText: 'Nachtfahrt' }).waitFor();
+        await assertNoHorizontalOverflow();
+
+        // Only own playlists are listed; foreign playlists must not appear in the picker.
+        const menuText = (await menu.textContent()) || '';
+        expect(menuText).toContain('My Evening Queue');
+        expect(menuText).toContain('Nachtfahrt');
+        expect(menuText).not.toContain('Shared Chill');
+        expect(menuText).not.toContain('Editorial Mix');
+        expect(await menu.locator('[data-testid="menu-new-playlist-btn"]').count()).toBe(1);
+
+        await menu.locator('[data-testid="menu-playlist-item"]', { hasText: 'Nachtfahrt' }).click();
+        await page.waitForSelector('[data-testid="playlist-action-ok"]');
+        expect(fake.playlistMutations.at(-1)).toMatchObject({
+          action: 'add',
+          uris: ['spotify:track:track-1'],
+        });
+
+        // 3b. Also verify "Neue Playlist…" inside the '+' menu creates a playlist and adds the track.
+        const track2Row = page.locator('#search-results .list-row', { hasText: 'Analog Drift' });
+        await track2Row.locator('[data-testid="add-to-playlist-btn"]').click();
+        await menu.waitFor();
+        await menu.locator('[data-testid="menu-new-playlist-btn"]').click();
+        await page.waitForSelector('[data-testid="create-playlist-dialog"]');
+        await page.fill('[data-testid="playlist-name-input"]', 'Spontan Public');
+        await page.check('[data-testid="playlist-public-checkbox"]');
+        await page.click('[data-testid="playlist-create-submit"]');
+        await page.waitForFunction(
+          () => document.querySelector('[data-testid="playlist-action-ok"]')?.textContent?.includes('Spontan Public'),
+        );
+        expect(fake.playlistMutations.slice(-2)).toMatchObject([
+          { action: 'create', body: { name: 'Spontan Public', public: true } },
+          { action: 'add', uris: ['spotify:track:track-2'] },
+        ]);
+
+        // 4. Verify '+' also works in Liked Songs and Album Detail, podcast subtabs remain removed,
+        //    and episodes inside a playlist NEVER get a '+' or remove button.
+        await page.click('#tab-library');
+        expect(await page.locator('.subtab[data-lib="shows"], .subtab[data-lib="episodes"]').count()).toBe(0);
+        await page.click('.subtab[data-lib="tracks"]');
+        await page.waitForSelector('#library-results .list-row [data-testid="add-to-playlist-btn"]');
+
+        await page.click('.subtab[data-lib="albums"]');
+        await page.locator('#library-results .card', { hasText: 'Test Patterns' }).getByRole('button', { name: 'Open' }).click();
+        await page.waitForSelector('#detail-content .list-row [data-testid="add-to-playlist-btn"]');
+
+        await page.click('#tab-library');
+        await page.click('.subtab[data-lib="playlists"]');
+        await ownCard.getByRole('button', { name: 'Open' }).click();
+        const epRow = page.locator('#detail-content .list-row[data-episode-id="ep-audio-1"]');
+        await epRow.waitFor();
+        expect(await epRow.locator('[data-testid="add-to-playlist-btn"]').count()).toBe(0);
+        expect(await epRow.locator('[data-testid="remove-from-playlist-btn"]').count()).toBe(0);
+
+        // 5. Open foreign readable playlist -> NO Delete button and NO Remove buttons.
+        await page.click('#detail-back-btn');
+        await foreignCard.getByRole('button', { name: 'Open' }).click();
+        await page.waitForSelector('#detail-content .list-row');
+        expect(await page.locator('[data-testid="playlist-delete-btn"]').count()).toBe(0);
+        expect(await page.locator('[data-testid="remove-from-playlist-btn"]').count()).toBe(0);
+        // Tracks inside foreign playlists can still be added to own playlists.
+        expect(await page.locator('#detail-content [data-testid="add-to-playlist-btn"]').count()).toBe(1);
+
+        // 6. Open own playlist ("Nachtfahrt") -> verify added track, remove it with snapshot_id, then delete playlist.
+        await page.click('#detail-back-btn');
+        await createdCard.getByRole('button', { name: 'Open' }).click();
+        const addedRow = page.locator('#detail-content .list-row', { hasText: 'Midnight Signal' });
+        await addedRow.waitFor();
+        await assertNoHorizontalOverflow();
+        expect(await page.locator('[data-testid="playlist-delete-btn"]').count()).toBe(1);
+
+        await addedRow.locator('[data-testid="remove-from-playlist-btn"]').click();
+        await page.waitForFunction(
+          () => document.querySelector('#detail-content')?.textContent?.includes('No playable audio tracks found in this playlist.'),
+        );
+        const removeRec = fake.playlistMutations.find((m) => m.action === 'remove');
+        expect(removeRec).toMatchObject({
+          action: 'remove',
+          uris: ['spotify:track:track-1'],
+        });
+        expect(removeRec?.snapshotId).toMatch(/^snap-/);
+
+        // 7. Delete playlist from Detail view (with confirmation).
+        await page.click('[data-testid="playlist-delete-btn"]');
+        await page.waitForSelector('[data-testid="delete-playlist-dialog"]');
+        await page.click('[data-testid="confirm-delete-playlist-btn"]');
+        await page.waitForSelector('#library-section:not([hidden])');
+        await page.waitForFunction(
+          () => !document.querySelector('#library-results')?.textContent?.includes('Nachtfahrt'),
+        );
+        expect(fake.playlistMutations.at(-1)).toMatchObject({
+          action: 'delete',
+          uris: [expect.stringMatching(/^spotify:playlist:playlist-created-/)],
+        });
+      } finally {
+        await context.close();
+      }
+    });
+  }
+
+  it('prompts the user to sign in again when playlist write scopes are missing or Spotify returns 403', async (ctx) => {
+    if (!browser) {
+      ctx.skip();
+      return;
+    }
+
+    const context = await browser.newContext();
+    const page = await context.newPage();
+    try {
+      await signIn(page);
+
+      // 1. Simulate an older session without playlist-modify-* scopes.
+      await page.evaluate(() => {
+        const s = JSON.parse(sessionStorage.getItem('tonspur_session') || '{}');
+        s.scope = 'streaming user-read-email playlist-read-private';
+        sessionStorage.setItem('tonspur_session', JSON.stringify(s));
+      });
+
+      await page.click('#tab-library');
+      await page.click('.subtab[data-lib="playlists"]');
+      await page.waitForSelector('[data-testid="new-playlist-btn"]');
+      await page.click('[data-testid="new-playlist-btn"]');
+
+      const scopeNotice = page.locator('[data-testid="playlist-scope-notice"]');
+      await scopeNotice.waitFor();
+      expect(await scopeNotice.textContent()).toContain('Für Playlist-Bearbeitung bitte neu anmelden');
+      expect(fake.playlistMutations).toHaveLength(0);
+
+      // 2. Restore scopes in storage, then force a server-side 403 on write.
+      await page.evaluate(() => {
+        const s = JSON.parse(sessionStorage.getItem('tonspur_session') || '{}');
+        s.scope = 'streaming playlist-read-private playlist-modify-private playlist-modify-public';
+        sessionStorage.setItem('tonspur_session', JSON.stringify(s));
+      });
+      await scopeNotice.getByRole('button', { name: 'Dismiss' }).click();
+
+      fake.forceNextPlaylistForbidden = true;
+      await page.click('[data-testid="new-playlist-btn"]');
+      await page.fill('[data-testid="playlist-name-input"]', 'Will Fail 403');
+      await page.click('[data-testid="playlist-create-submit"]');
+
+      await scopeNotice.waitFor();
+      expect(await scopeNotice.textContent()).toContain('Für Playlist-Bearbeitung bitte neu anmelden');
     } finally {
       await context.close();
     }

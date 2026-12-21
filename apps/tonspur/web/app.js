@@ -10,6 +10,7 @@ import {
   startLogin,
 } from './pkce.js';
 import { createPlayerController } from './player.js';
+import { createPlaylistManager } from './playlists.js';
 import {
   SpotifyApiError,
   getAlbum,
@@ -79,6 +80,8 @@ const els = {
 
 let config = null;
 let playerCtrl = null;
+let currentUser = null;
+let currentDetailPlaylistId = null;
 let activeTab = 'search';
 let activeLibraryTab = 'tracks';
 let currentDurationMs = 0;
@@ -91,7 +94,7 @@ function showNotice(message, kind = 'error', testId = '') {
   if (existing) existing.remove();
 
   const box = document.createElement('div');
-  box.className = kind === 'warn' ? 'notice notice-warn' : 'notice';
+  box.className = kind === 'warn' ? 'notice notice-warn' : kind === 'ok' ? 'notice notice-ok' : 'notice';
   box.setAttribute('role', 'alert');
   if (testId) box.dataset.testid = testId;
 
@@ -173,6 +176,31 @@ function handleError(err) {
   }
   showNotice(err?.message || 'Unexpected error.', 'error');
 }
+
+const playlistMgr = createPlaylistManager({
+  getConfig: () => config,
+  getCurrentUser: () => currentUser,
+  showNotice,
+  handleError,
+  onPlaylistListChanged: () => {
+    if (activeTab === 'library' && activeLibraryTab === 'playlists') {
+      loadLibrary('playlists');
+    }
+  },
+  onPlaylistDetailChanged: (pl, { force = false } = {}) => {
+    if (!els.detailSection.hidden && (force || currentDetailPlaylistId === pl.id)) {
+      openPlaylistDetail(pl);
+    }
+  },
+  onPlaylistDeleted: (pl) => {
+    if (!els.detailSection.hidden && currentDetailPlaylistId === pl.id) {
+      closeDetailView();
+    }
+    if (activeTab === 'library' && activeLibraryTab === 'playlists') {
+      loadLibrary('playlists');
+    }
+  },
+});
 
 async function playPayload(payload) {
   const deviceId = playerCtrl?.getDeviceId();
@@ -266,7 +294,7 @@ function setDeviceStatus(message, isError = false) {
   }
 }
 
-function renderTrackList(tracks, contextUri = null) {
+function renderTrackList(tracks, contextUri = null, options = {}) {
   const list = document.createElement('div');
   list.className = 'list';
 
@@ -299,6 +327,12 @@ function renderTrackList(tracks, contextUri = null) {
 
     const actions = document.createElement('div');
     actions.className = 'row-actions';
+    const addBtn = playlistMgr.createAddToPlaylistButton(track);
+    if (addBtn) actions.append(addBtn);
+    if (options.playlist) {
+      const removeBtn = playlistMgr.createRemoveFromPlaylistButton(track, options.playlist);
+      if (removeBtn) actions.append(removeBtn);
+    }
     const playBtn = document.createElement('button');
     playBtn.type = 'button';
     playBtn.className = 'btn btn-primary btn-sm';
@@ -357,7 +391,7 @@ function renderEpisodeList(episodes) {
   return list;
 }
 
-function renderCardGrid(items, { getSubtitle, onOpen, onPlay }) {
+function renderCardGrid(items, { getSubtitle, onOpen, onPlay, getExtraAction }) {
   const grid = document.createElement('div');
   grid.className = 'card-grid';
 
@@ -396,6 +430,11 @@ function renderCardGrid(items, { getSubtitle, onOpen, onPlay }) {
       actions.appendChild(playBtn);
     }
 
+    if (getExtraAction) {
+      const extraBtn = getExtraAction(item);
+      if (extraBtn) actions.appendChild(extraBtn);
+    }
+
     card.append(title, sub, actions);
     grid.appendChild(card);
   }
@@ -404,6 +443,8 @@ function renderCardGrid(items, { getSubtitle, onOpen, onPlay }) {
 }
 
 function openDetailView(title) {
+  currentDetailPlaylistId = null;
+  document.getElementById('detail-playlist-delete')?.remove();
   els.searchSection.hidden = true;
   els.librarySection.hidden = true;
   els.detailSection.hidden = false;
@@ -412,6 +453,8 @@ function openDetailView(title) {
 }
 
 function closeDetailView() {
+  currentDetailPlaylistId = null;
+  document.getElementById('detail-playlist-delete')?.remove();
   els.detailSection.hidden = true;
   els.searchSection.hidden = activeTab !== 'search';
   els.librarySection.hidden = activeTab !== 'library';
@@ -440,11 +483,18 @@ async function openAlbumDetail(album) {
 
 async function openPlaylistDetail(playlist) {
   openDetailView(playlist.name);
+  currentDetailPlaylistId = playlist.id;
   try {
-    const [, itemsData] = await Promise.all([
+    const [fullPlaylist, itemsData] = await Promise.all([
       getPlaylist(config, playlist.id).catch(() => playlist),
       getPlaylistItems(config, playlist.id),
     ]);
+    const effectivePlaylist = fullPlaylist || playlist;
+    const deleteBtn = playlistMgr.createDeletePlaylistButton(effectivePlaylist);
+    if (deleteBtn && els.detailTitle.parentElement) {
+      deleteBtn.id = 'detail-playlist-delete';
+      els.detailTitle.parentElement.appendChild(deleteBtn);
+    }
     const allowed = filterPlaylistItems(itemsData?.items || []);
     const tracks = allowed.filter((m) => m.type === 'track');
     const episodes = allowed.filter((m) => m.type === 'episode');
@@ -457,7 +507,9 @@ async function openPlaylistDetail(playlist) {
       return;
     }
     if (tracks.length > 0) {
-      els.detailContent.appendChild(renderTrackList(tracks, playlist.uri));
+      els.detailContent.appendChild(
+        renderTrackList(tracks, effectivePlaylist.uri, { playlist: effectivePlaylist }),
+      );
     }
     if (episodes.length > 0) {
       els.detailContent.appendChild(renderEpisodeList(episodes));
@@ -569,9 +621,15 @@ async function loadLibrary(section) {
       );
     } else if (section === 'playlists') {
       const data = await getUserPlaylists(config);
+      if (activeLibraryTab !== 'playlists') return;
+      els.libraryResults.replaceChildren();
+      els.libraryResults.appendChild(playlistMgr.createPlaylistsToolbar());
       const playlists = (data?.items || []).filter(Boolean);
       if (playlists.length === 0) {
-        els.libraryResults.textContent = 'No playlists found.';
+        const empty = document.createElement('p');
+        empty.className = 'empty-hint';
+        empty.textContent = 'No playlists found.';
+        els.libraryResults.appendChild(empty);
         return;
       }
       els.libraryResults.appendChild(
@@ -579,6 +637,7 @@ async function loadLibrary(section) {
           getSubtitle: (p) => p.owner?.display_name || 'Playlist',
           onOpen: openPlaylistDetail,
           onPlay: (p) => playPayload({ context_uri: p.uri }),
+          getExtraAction: (p) => playlistMgr.createDeletePlaylistButton(p, { compact: true }),
         }),
       );
     }
@@ -681,6 +740,9 @@ function updateNowPlaying(state) {
 
 function showSignedOut() {
   closeNowPlayingView({ restoreFocus: false });
+  playlistMgr.closeSheet();
+  currentUser = null;
+  currentDetailPlaylistId = null;
   if (playerCtrl) {
     playerCtrl.disconnect();
     playerCtrl = null;
@@ -704,6 +766,7 @@ async function enterSignedInApp() {
 
   try {
     const profile = await getMe(config);
+    currentUser = profile;
     els.userName.textContent = profile.display_name || profile.id || 'Signed in';
     if (profile.product && profile.product !== 'premium') {
       showNotice(

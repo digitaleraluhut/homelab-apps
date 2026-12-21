@@ -1074,3 +1074,262 @@ body.modal-open {
     max-width: 100%;
   }
 }
+
+/* Playlist management */
+.notice-ok {
+  border-color: var(--accent);
+  background: #122b1a;
+}
+
+.detail-bar h2 {
+  flex: 1;
+  min-width: 0;
+}
+
+.playlists-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  margin-bottom: 0.75rem;
+}
+
+.btn-row-icon {
+  min-width: 30px;
+  height: 30px;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 1rem;
+  line-height: 1;
+}
+
+.btn-danger-subtle {
+  color: var(--muted);
+}
+
+.btn-danger-subtle:hover {
+  border-color: var(--danger-border);
+  background: var(--danger-bg);
+  color: var(--text);
+}
+
+.btn-danger {
+  background: var(--danger-border);
+  color: #fff;
+}
+
+.btn-danger:hover {
+  filter: brightness(1.1);
+}
+
+.btn:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.pl-icon {
+  width: 14px;
+  height: 14px;
+  display: block;
+}
+
+.pl-sheet-backdrop {
+  position: fixed;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.65);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 1rem;
+  z-index: 110;
+}
+
+.pl-sheet {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  width: 100%;
+  max-width: 380px;
+  max-height: 80vh;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.5);
+}
+
+.pl-sheet-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  padding: 0.85rem 1rem;
+  border-bottom: 1px solid var(--border);
+}
+
+.pl-sheet-titles {
+  min-width: 0;
+}
+
+.pl-sheet-title {
+  margin: 0;
+  font-size: 1rem;
+}
+
+.pl-sheet-sub {
+  margin-top: 0.15rem;
+  font-size: 0.8rem;
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.pl-sheet-body {
+  padding: 0.85rem 1rem 1rem;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+}
+
+.pl-menu-list {
+  display: flex;
+  flex-direction: column;
+  gap: 0.4rem;
+}
+
+.pl-menu-item {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  padding: 0.6rem 0.8rem;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--text);
+  font: inherit;
+  font-size: 0.9rem;
+  text-align: left;
+  cursor: pointer;
+}
+
+.pl-menu-item:hover {
+  background: var(--surface-hover);
+}
+
+.pl-menu-item-new {
+  border-color: var(--accent);
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.pl-menu-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pl-menu-meta {
+  font-size: 0.75rem;
+  color: var(--muted);
+  flex-shrink: 0;
+}
+
+.pl-menu-status {
+  margin: 0.35rem 0;
+  font-size: 0.85rem;
+}
+
+.pl-form {
+  display: flex;
+  flex-direction: column;
+  gap: 0.85rem;
+}
+
+.pl-label {
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+  font-size: 0.85rem;
+  color: var(--muted);
+}
+
+.pl-input {
+  width: 100%;
+  padding: 0.55rem 0.75rem;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--text);
+  font: inherit;
+  font-size: 0.95rem;
+}
+
+.pl-checkbox-row {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  font-size: 0.88rem;
+  cursor: pointer;
+}
+
+.pl-checkbox-row input {
+  accent-color: var(--accent);
+}
+
+.pl-confirm-text {
+  margin: 0.15rem 0 0.75rem;
+  font-size: 0.92rem;
+  line-height: 1.4;
+}
+
+.pl-sheet-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 0.5rem;
+}
+
+@media (max-width: 600px) {
+  .pl-sheet-backdrop {
+    align-items: flex-end;
+    padding: 0;
+  }
+
+  .pl-sheet {
+    max-width: none;
+    border-radius: 16px 16px 0 0;
+    border-bottom: none;
+    max-height: 75vh;
+    padding-bottom: env(safe-area-inset-bottom, 0px);
+  }
+
+  .row-actions {
+    gap: 0.3rem;
+  }
+
+  .row-actions .btn-row-icon {
+    min-width: 28px;
+    height: 28px;
+    padding: 0;
+    font-size: 0.95rem;
+  }
+
+  .card-actions {
+    gap: 0.3rem;
+  }
+
+  .card-actions .btn-sm {
+    padding: 0.3rem 0.55rem;
+    font-size: 0.78rem;
+  }
+
+  .card-actions .btn-row-icon {
+    min-width: 28px;
+    height: 28px;
+    padding: 0;
+  }
+}
