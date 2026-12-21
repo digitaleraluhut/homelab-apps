@@ -881,9 +881,9 @@ describe('tonspur browser contract tests', () => {
 
       // 1. Simulate an older session without playlist-modify-* scopes.
       await page.evaluate(() => {
-        const s = JSON.parse(sessionStorage.getItem('tonspur_session') || '{}');
+        const s = JSON.parse(localStorage.getItem('tonspur_session') || '{}');
         s.scope = 'streaming user-read-email playlist-read-private';
-        sessionStorage.setItem('tonspur_session', JSON.stringify(s));
+        localStorage.setItem('tonspur_session', JSON.stringify(s));
       });
 
       await page.click('#tab-library');
@@ -898,9 +898,9 @@ describe('tonspur browser contract tests', () => {
 
       // 2. Restore scopes in storage, then force a server-side 403 on write.
       await page.evaluate(() => {
-        const s = JSON.parse(sessionStorage.getItem('tonspur_session') || '{}');
+        const s = JSON.parse(localStorage.getItem('tonspur_session') || '{}');
         s.scope = 'streaming playlist-read-private playlist-modify-private playlist-modify-public';
-        sessionStorage.setItem('tonspur_session', JSON.stringify(s));
+        localStorage.setItem('tonspur_session', JSON.stringify(s));
       });
       await scopeNotice.getByRole('button', { name: 'Dismiss' }).click();
 
@@ -1111,9 +1111,9 @@ describe('tonspur browser contract tests', () => {
         await addBtn.waitFor({ state: 'visible' });
 
         await page.evaluate(() => {
-          const s = JSON.parse(sessionStorage.getItem('tonspur_session') || '{}');
+          const s = JSON.parse(localStorage.getItem('tonspur_session') || '{}');
           s.scope = 'streaming user-read-email playlist-read-private';
-          sessionStorage.setItem('tonspur_session', JSON.stringify(s));
+          localStorage.setItem('tonspur_session', JSON.stringify(s));
         });
         const mutationsBefore = fake.playlistMutations.length;
         await addBtn.click();
@@ -1125,9 +1125,9 @@ describe('tonspur browser contract tests', () => {
         await scopeNotice.getByRole('button', { name: 'Dismiss' }).click();
 
         await page.evaluate(() => {
-          const s = JSON.parse(sessionStorage.getItem('tonspur_session') || '{}');
+          const s = JSON.parse(localStorage.getItem('tonspur_session') || '{}');
           s.scope = 'streaming playlist-read-private playlist-modify-private playlist-modify-public';
-          sessionStorage.setItem('tonspur_session', JSON.stringify(s));
+          localStorage.setItem('tonspur_session', JSON.stringify(s));
         });
         fake.forceNextPlaylistForbidden = true;
         await addBtn.click();
@@ -1395,6 +1395,107 @@ describe('tonspur browser contract tests', () => {
         });
       });
       await autoplayNotice.waitFor({ state: 'detached' });
+    } finally {
+      await context.close();
+    }
+  });
+
+  it('survives PWA restart (fresh tab with empty sessionStorage) and refreshes on visibility/pageshow', async (ctx) => {
+    if (!browser) {
+      ctx.skip();
+      return;
+    }
+
+    const context = await browser.newContext();
+    const page1 = await context.newPage();
+    try {
+      await signIn(page1);
+
+      const stored = await page1.evaluate(() => ({
+        local: localStorage.getItem('tonspur_session'),
+        session: sessionStorage.getItem('tonspur_session'),
+      }));
+      expect(stored.local).toBeTruthy();
+      expect(stored.session).toBeNull();
+
+      // Close the page and open a brand-new page in the same context (simulates iOS terminating
+      // the PWA and relaunching it: sessionStorage is empty, localStorage survives).
+      await page1.close();
+      const page2 = await context.newPage();
+      await page2.goto(web.baseUrl);
+      await page2.waitForSelector('#app-view:not([hidden])');
+      expect(await page2.textContent('#user-name')).toBe('Test Listener');
+      expect(await page2.evaluate(() => sessionStorage.length)).toBe(0);
+
+      // Simulate returning to the PWA with a soon-to-expire token: pageshow proactively refreshes.
+      await page2.evaluate(() => {
+        const s = JSON.parse(localStorage.getItem('tonspur_session') || '{}');
+        s.expiresAt = Date.now() + 60_000;
+        localStorage.setItem('tonspur_session', JSON.stringify(s));
+        window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true }));
+      });
+      await waitForCondition(() => fake.refreshCount >= 1);
+      expect(fake.refreshCount).toBe(1);
+    } finally {
+      await context.close();
+    }
+  });
+
+  it('keeps the session on transient refresh failures (network error, 503) and clears it only on invalid_grant', async (ctx) => {
+    if (!browser) {
+      ctx.skip();
+      return;
+    }
+
+    const context = await browser.newContext();
+    const page = await context.newPage();
+    try {
+      await signIn(page);
+
+      const expireToken = () =>
+        page.evaluate(() => {
+          const s = JSON.parse(localStorage.getItem('tonspur_session') || '{}');
+          s.expiresAt = Date.now() - 5_000;
+          localStorage.setItem('tonspur_session', JSON.stringify(s));
+        });
+
+      // 1. Network error during token refresh must keep the session and stay signed in.
+      await expireToken();
+      let abortNextToken = true;
+      await page.route('**/accounts/api/token', (route: any) => {
+        if (abortNextToken) {
+          abortNextToken = false;
+          return route.abort('failed');
+        }
+        return route.continue();
+      });
+
+      await page.fill('#search-input', 'Midnight');
+      await page.click('#search-btn');
+      await page.waitForSelector('#notices .notice');
+      expect(await page.isVisible('#app-view')).toBe(true);
+      expect(await page.isVisible('#auth-view')).toBe(false);
+      expect(await page.evaluate(() => localStorage.getItem('tonspur_session'))).toBeTruthy();
+
+      // 2. Transient 503 during token refresh must also keep the session.
+      fake.nextRefreshFailure = { status: 503, body: { error: 'temporarily_unavailable' } };
+      await page.click('#search-btn');
+      await page.waitForSelector('#notices .notice');
+      expect(await page.isVisible('#app-view')).toBe(true);
+      expect(await page.evaluate(() => localStorage.getItem('tonspur_session'))).toBeTruthy();
+
+      // 3. Once Spotify recovers, retrying succeeds with the preserved refresh token.
+      await page.click('#search-btn');
+      await page.waitForSelector('#search-results .result-group');
+      expect(fake.refreshCount).toBe(1);
+
+      // 4. Genuine invalid_grant clears the session and returns to the sign-in screen.
+      await expireToken();
+      fake.nextRefreshFailure = 'invalid_grant';
+      await page.click('#search-btn');
+      await page.waitForSelector('#auth-view:not([hidden])');
+      await page.waitForSelector('[data-testid="auth-error"]');
+      expect(await page.evaluate(() => localStorage.getItem('tonspur_session'))).toBeNull();
     } finally {
       await context.close();
     }
