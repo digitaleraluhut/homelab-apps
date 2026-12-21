@@ -145,7 +145,25 @@ const nginxConf = new k8s.core.v1.ConfigMap(
   { dependsOn: [ns] },
 );
 
-const webFiles = loadWebFiles(WEB_DIR);
+// Every release gets its own URLs (?v=<hash of the web files>) for the stylesheet, the entry module and
+// the modules it imports: a browser or CDN that still holds an older file can never combine it with a
+// newer index.html (Cloudflare sets a 4-hour browser cache on .js and .css).
+function versionWebFiles(files: Record<string, string>): Record<string, string> {
+  const version = createHash('sha256').update(JSON.stringify(files)).digest('hex').slice(0, 12);
+  const out: Record<string, string> = {};
+  for (const [name, content] of Object.entries(files)) {
+    if (name === 'index.html') {
+      out[name] = content.replace(/(src|href)="\/([\w.-]+\.(?:js|css))"/g, `$1="/$2?v=${version}"`);
+    } else if (name.endsWith('.js')) {
+      out[name] = content.replace(/(from\s+['"]\.\/[\w.-]+\.js)(['"])/g, `$1?v=${version}$2`);
+    } else {
+      out[name] = content;
+    }
+  }
+  return out;
+}
+
+const webFiles = versionWebFiles(loadWebFiles(WEB_DIR));
 const configJson = appDomain.apply(
   (d) =>
     JSON.stringify(

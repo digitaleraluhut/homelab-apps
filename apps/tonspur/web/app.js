@@ -59,6 +59,7 @@ const els = {
   nowArt: document.getElementById('now-art'),
   nowTitle: document.getElementById('now-title'),
   nowSubtitle: document.getElementById('now-subtitle'),
+  nowAlbum: document.getElementById('now-album'),
   prevBtn: document.getElementById('prev-btn'),
   playPauseBtn: document.getElementById('play-pause-btn'),
   nextBtn: document.getElementById('next-btn'),
@@ -158,6 +159,20 @@ async function playPayload(payload) {
   }
 }
 
+function albumLink(album) {
+  const btn = document.createElement('button');
+  btn.type = 'button';
+  btn.className = 'link-btn album-link';
+  btn.textContent = album.name;
+  btn.addEventListener('click', () => openAlbumDetail(album));
+  return btn;
+}
+
+function setPlayPause(paused) {
+  els.playPauseBtn.dataset.state = paused ? 'paused' : 'playing';
+  els.playPauseBtn.setAttribute('aria-label', paused ? 'Play' : 'Pause');
+}
+
 function renderTrackList(tracks, contextUri = null) {
   const list = document.createElement('div');
   list.className = 'list';
@@ -177,7 +192,15 @@ function renderTrackList(tracks, contextUri = null) {
     const sub = document.createElement('div');
     sub.className = 'row-sub';
     const artists = (track.artists || []).map((a) => a.name).join(', ');
-    sub.textContent = [artists, track.album?.name, formatMs(track.duration_ms)].filter(Boolean).join(' · ');
+    // The album name opens the album in the app (not inside that album's own list).
+    const album = track.album;
+    if (album?.id && album.name && album.uri !== contextUri) {
+      if (artists) sub.append(`${artists} · `);
+      sub.append(albumLink(album));
+      sub.append(` · ${formatMs(track.duration_ms)}`);
+    } else {
+      sub.textContent = [artists, album?.name, formatMs(track.duration_ms)].filter(Boolean).join(' · ');
+    }
     meta.append(title, sub);
 
     const actions = document.createElement('div');
@@ -531,7 +554,8 @@ async function loadLibrary(section) {
 
 function updateNowPlaying(state) {
   if (!state || state.blocked) {
-    els.playPauseBtn.textContent = 'Play';
+    setPlayPause(true);
+    els.nowAlbum.hidden = true;
     if (state?.blocked) {
       els.nowTitle.textContent = 'Playback blocked';
       els.nowSubtitle.textContent = 'Video content is not permitted';
@@ -546,6 +570,15 @@ function updateNowPlaying(state) {
   els.nowTitle.textContent = track.name || 'Unknown';
   const artists = (track.artists || []).map((a) => a.name).join(', ');
   els.nowSubtitle.textContent = artists || track.album?.name || '';
+  // Album of the current track, opened in the app; the SDK gives its uri (spotify:album:<id>).
+  const albumId = track.album?.uri?.startsWith('spotify:album:') ? track.album.uri.slice(14) : '';
+  if (albumId && track.album?.name) {
+    els.nowAlbum.textContent = track.album.name;
+    els.nowAlbum.onclick = () => openAlbumDetail({ id: albumId, name: track.album.name, uri: track.album.uri });
+    els.nowAlbum.hidden = false;
+  } else {
+    els.nowAlbum.hidden = true;
+  }
 
   const artUrl = firstImageUrl(track.album?.images);
   if (artUrl) {
@@ -558,7 +591,7 @@ function updateNowPlaying(state) {
 
   const itemType = track.type === 'episode' ? 'episode' : 'track';
 
-  els.playPauseBtn.textContent = state.paused ? 'Play' : 'Pause';
+  setPlayPause(state.paused);
   currentDurationMs = Number(state.duration || track.duration_ms || 0);
   const positionMs = Number(state.position || 0);
   els.timePos.textContent = formatMs(positionMs);

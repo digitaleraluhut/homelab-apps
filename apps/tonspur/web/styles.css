@@ -449,3 +449,38 @@ body {
     align-items: flex-start;
   }
 }
+
+/* Player controls as icons; play and pause share one button. */
+.icon {
+  width: 20px;
+  height: 20px;
+  display: block;
+}
+#play-pause-btn[data-state="paused"] .icon-pause,
+#play-pause-btn[data-state="playing"] .icon-play {
+  display: none;
+}
+
+/* Album names open the album inside the app. */
+.link-btn {
+  background: none;
+  border: none;
+  padding: 0;
+  color: inherit;
+  font: inherit;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  cursor: pointer;
+}
+.link-btn:hover {
+  color: var(--accent);
+}
+.now-album {
+  font-size: 0.8rem;
+  color: var(--muted);
+}
+
+/* The playback position bar in the app's green instead of the browser's default blue. */
+#seek-slider {
+  accent-color: var(--accent);
+}
