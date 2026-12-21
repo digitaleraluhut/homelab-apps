@@ -72,7 +72,6 @@ const els = {
   timePos: document.getElementById('time-pos'),
   timeDur: document.getElementById('time-dur'),
   deviceStatus: document.getElementById('device-status'),
-  volumeSlider: document.getElementById('volume-slider'),
 };
 
 let config = null;
@@ -703,9 +702,6 @@ function bindEvents() {
   els.nextBtn.addEventListener('click', () => playerCtrl?.nextTrack());
   els.seekSlider.addEventListener('change', () => {
     playerCtrl?.seek(Number(els.seekSlider.value));
-  });
-  els.volumeSlider.addEventListener('input', () => {
-    playerCtrl?.setVolume(Number(els.volumeSlider.value) / 100);
   });
 }
 

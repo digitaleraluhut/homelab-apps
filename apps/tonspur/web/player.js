@@ -52,7 +52,7 @@ export function createPlayerController(config, callbacks) {
           })
           .catch((err) => callbacks.onError?.(err.message));
       },
-      volume: 0.8,
+      volume: 1,
     });
 
     player.addListener('ready', ({ device_id }) => {
@@ -117,9 +117,6 @@ export function createPlayerController(config, callbacks) {
     },
     seek(positionMs) {
       return player ? player.seek(positionMs) : Promise.resolve();
-    },
-    setVolume(value) {
-      return player ? player.setVolume(value) : Promise.resolve();
     },
     disconnect() {
       if (player) {
