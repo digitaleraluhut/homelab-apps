@@ -2,6 +2,6 @@ config:
   tonspur:homelabStack: mrsimpson/homelab/dev
   # Public Client ID from https://developer.spotify.com/dashboard (PKCE uses no client secret).
   # Replace the placeholder with the real Client ID before deploying.
-  tonspur:spotifyClientId: REPLACE-WITH-SPOTIFY-CLIENT-ID
+  tonspur:spotifyClientId: 896fd06275564854a10b16599bfe620d
   # Pinned by tag and digest (same multi-arch index as apps/wiki); Renovate tracks :*Image: keys.
   tonspur:nginxImage: docker.io/nginxinc/nginx-unprivileged:1.31.7-alpine@sha256:b5047b9b76845eac124358373c6852377c52e4b05834a47647e955dd91cb8f1e
