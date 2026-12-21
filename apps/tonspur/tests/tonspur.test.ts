@@ -81,6 +81,8 @@ describe('tonspur rendered resources', () => {
     expect(mountByPath('/usr/share/nginx/html')).toMatchObject({ readOnly: true });
     expect(mountByPath('/etc/nginx/nginx.conf')).toMatchObject({ subPath: 'nginx.conf', readOnly: true });
     expect(nginxConfigMap.data['nginx.conf']).toContain('listen 8080;');
+    // Files are revalidated on every load, so an update never mixes old and new modules.
+    expect(nginxConfigMap.data['nginx.conf']).toContain('add_header Cache-Control "no-cache" always;');
     expect(nginxConfigMap.data['nginx.conf']).toContain("script-src 'self' https://sdk.scdn.co");
     expect(nginxConfigMap.data['nginx.conf']).toContain('frame-src https://sdk.scdn.co');
     expect(nginxConfigMap.data['nginx.conf']).toContain(
