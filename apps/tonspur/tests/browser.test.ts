@@ -430,4 +430,98 @@ describe('tonspur browser contract tests', () => {
       await other.close();
     }
   });
+
+  it('shows the player controls as icons and switches play and pause with the player state', async (ctx) => {
+    if (!browser) {
+      ctx.skip();
+      return;
+    }
+    const context = await browser.newContext();
+    const page = await context.newPage();
+    try {
+      await signIn(page);
+      for (const id of ['prev-btn', 'play-pause-btn', 'next-btn']) {
+        expect(await page.locator(`#${id} svg`).count()).toBeGreaterThan(0);
+        expect((await page.textContent(`#${id}`))?.trim()).toBe('');
+      }
+      const emit = (paused: boolean) =>
+        page.evaluate((p) => {
+          (window as any).__fakeSpotifyPlayer.emit('player_state_changed', {
+            paused: p,
+            position: 0,
+            duration: 60000,
+            track_window: {
+              current_track: {
+                id: 'track-1',
+                uri: 'spotify:track:track-1',
+                type: 'track',
+                media_type: 'audio',
+                name: 'Midnight Signal',
+                artists: [{ name: 'The Oscillators' }],
+                album: { name: 'Test Patterns', uri: 'spotify:album:album-1', images: [] },
+              },
+            },
+          });
+        }, paused);
+      await emit(false);
+      await page.waitForSelector('#play-pause-btn[aria-label="Pause"]');
+      expect(await page.isVisible('#play-pause-btn .icon-pause')).toBe(true);
+      expect(await page.isVisible('#play-pause-btn .icon-play')).toBe(false);
+      await emit(true);
+      await page.waitForSelector('#play-pause-btn[aria-label="Play"]');
+      expect(await page.isVisible('#play-pause-btn .icon-play')).toBe(true);
+    } finally {
+      await context.close();
+    }
+  });
+
+  it('opens the album inside the app from a track row and from the now-playing bar', async (ctx) => {
+    if (!browser) {
+      ctx.skip();
+      return;
+    }
+    const context = await browser.newContext();
+    const page = await context.newPage();
+    try {
+      await signIn(page);
+      await page.fill('#search-input', 'Midnight');
+      await page.click('#search-btn');
+      await page.waitForSelector('#search-results .album-link');
+      await page.click('#search-results .album-link');
+      await page.waitForFunction(() => document.querySelector('#detail-title')?.textContent === 'Test Patterns');
+      expect(await page.isVisible('#detail-title')).toBe(true);
+      // Inside the album's own list the album name is not a link again.
+      expect(await page.locator('#detail-content .album-link').count()).toBe(0);
+
+      await page.evaluate(() => {
+        (window as any).__fakeSpotifyPlayer.emit('player_state_changed', {
+          paused: false,
+          position: 0,
+          duration: 60000,
+          track_window: {
+            current_track: {
+              id: 'track-1',
+              uri: 'spotify:track:track-1',
+              type: 'track',
+              media_type: 'audio',
+              name: 'Midnight Signal',
+              artists: [{ name: 'The Oscillators' }],
+              album: { name: 'Test Patterns', uri: 'spotify:album:album-1', images: [] },
+            },
+          },
+        });
+      });
+      await page.waitForSelector('#now-album:not([hidden])');
+      expect(await page.textContent('#now-album')).toBe('Test Patterns');
+      await page.evaluate(() => {
+        (document.querySelector('#detail-title') as HTMLElement).textContent = '';
+      });
+      await page.click('#now-album');
+      await page.waitForFunction(() => document.querySelector('#detail-title')?.textContent === 'Test Patterns');
+      // Never a link out to Spotify's own player.
+      expect(await page.locator('a[href*="open.spotify.com"]').count()).toBe(0);
+    } finally {
+      await context.close();
+    }
+  });
 });

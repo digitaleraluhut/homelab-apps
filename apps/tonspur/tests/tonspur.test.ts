@@ -37,8 +37,19 @@ describe('tonspur rendered resources', () => {
 
   it('packages every file in apps/tonspur/web plus config.json into the ConfigMap (well under 1 MiB)', () => {
     const diskFiles = readdirSync(webDir).sort();
+    // Each release references its files with one version (?v=<hash>), so no cache mixes releases;
+    // apart from that the served files are the files on disk.
+    const html = webConfigMap.data['index.html'];
+    const version = html.match(/src="\/app\.js\?v=([0-9a-f]{12})"/)?.[1];
+    expect(version).toBeTruthy();
+    expect(html).toContain(`href="/styles.css?v=${version}"`);
+    const unversion = (text: string) => text.split(`?v=${version}`).join('');
     for (const file of diskFiles) {
-      expect(webConfigMap.data[file]).toBe(readFileSync(path.join(webDir, file), 'utf8'));
+      expect(unversion(webConfigMap.data[file])).toBe(readFileSync(path.join(webDir, file), 'utf8'));
+      if (file.endsWith('.js')) {
+        const imports = [...webConfigMap.data[file].matchAll(/from\s+['"](\.\/[^'"]+)['"]/g)].map((m) => m[1]);
+        for (const spec of imports) expect(spec).toMatch(new RegExp(`\\.js\\?v=${version}$`));
+      }
     }
 
     const cfg = JSON.parse(webConfigMap.data['config.json']);
