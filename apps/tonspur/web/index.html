@@ -152,10 +152,25 @@
         </div>
 
         <div class="np-bottom">
-          <div class="np-meta">
-            <div class="np-title" id="np-title">Nothing playing</div>
-            <div class="np-subtitle" id="np-subtitle"></div>
-            <button type="button" class="link-btn np-album" id="np-album" hidden></button>
+          <div class="np-meta-row">
+            <div class="np-meta">
+              <div class="np-title" id="np-title">Nothing playing</div>
+              <div class="np-subtitle" id="np-subtitle"></div>
+              <button type="button" class="link-btn np-album" id="np-album" hidden></button>
+            </div>
+            <button
+              type="button"
+              class="np-add-btn"
+              id="np-add-to-playlist-btn"
+              aria-label="Zu Playlist hinzufügen"
+              title="Zu Playlist hinzufügen"
+              data-testid="np-add-to-playlist-btn"
+              hidden
+            >
+              <svg class="np-add-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+                <path fill="currentColor" d="M11 5h2v6h6v2h-6v6h-2v-6H5v-2h6z"/>
+              </svg>
+            </button>
           </div>
 
           <div class="np-progress">

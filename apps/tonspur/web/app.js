@@ -70,6 +70,7 @@ const els = {
   npTitle: document.getElementById('np-title'),
   npSubtitle: document.getElementById('np-subtitle'),
   npAlbum: document.getElementById('np-album'),
+  npAddToPlaylistBtn: document.getElementById('np-add-to-playlist-btn'),
   npSeekSlider: document.getElementById('np-seek-slider'),
   npTimePos: document.getElementById('np-time-pos'),
   npTimeDur: document.getElementById('np-time-dur'),
@@ -88,6 +89,7 @@ let currentDurationMs = 0;
 let isNowPlayingOpen = false;
 let nowPlayingHistoryPushed = false;
 let previousFocusEl = null;
+let currentPlayingTrack = null;
 
 function showNotice(message, kind = 'error', testId = '') {
   const existing = testId ? els.notices.querySelector(`[data-testid="${testId}"]`) : null;
@@ -250,6 +252,7 @@ function openNowPlayingView() {
 
 function closeNowPlayingView({ fromPopstate = false, restoreFocus = true } = {}) {
   if (!isNowPlayingOpen) return;
+  playlistMgr.closeSheet({ restoreFocus: false });
   isNowPlayingOpen = false;
   els.nowPlayingDialog.hidden = true;
   els.nowPlayingTrigger.setAttribute('aria-expanded', 'false');
@@ -646,9 +649,24 @@ async function loadLibrary(section) {
   }
 }
 
+function setNowPlayingAddableTrack(track) {
+  if (playlistMgr.isAddableTrack(track)) {
+    currentPlayingTrack = {
+      uri: track.uri,
+      name: track.name || 'Unknown',
+      type: 'track',
+    };
+    els.npAddToPlaylistBtn.hidden = false;
+  } else {
+    currentPlayingTrack = null;
+    els.npAddToPlaylistBtn.hidden = true;
+  }
+}
+
 function updateNowPlaying(state) {
   if (!state || state.blocked) {
     setPlayPause(true);
+    setNowPlayingAddableTrack(null);
     els.nowAlbum.hidden = true;
     els.npAlbum.hidden = true;
     if (state?.blocked) {
@@ -665,7 +683,12 @@ function updateNowPlaying(state) {
   }
 
   const track = state.track_window?.current_track;
-  if (!track) return;
+  if (!track) {
+    setNowPlayingAddableTrack(null);
+    return;
+  }
+
+  setNowPlayingAddableTrack(track);
 
   const titleText = track.name || 'Unknown';
   const artists = (track.artists || []).map((a) => a.name).join(', ');
@@ -740,7 +763,8 @@ function updateNowPlaying(state) {
 
 function showSignedOut() {
   closeNowPlayingView({ restoreFocus: false });
-  playlistMgr.closeSheet();
+  playlistMgr.closeSheet({ restoreFocus: false });
+  setNowPlayingAddableTrack(null);
   currentUser = null;
   currentDetailPlaylistId = null;
   if (playerCtrl) {
@@ -850,9 +874,15 @@ function bindEvents() {
   });
 
   els.npCloseBtn.addEventListener('click', () => closeNowPlayingView());
+  els.npAddToPlaylistBtn.addEventListener('click', () => {
+    if (!currentPlayingTrack) return;
+    playlistMgr.openAddToPlaylistMenu(currentPlayingTrack, {
+      returnFocusTo: els.npAddToPlaylistBtn,
+    });
+  });
 
   document.addEventListener('keydown', (e) => {
-    if (!isNowPlayingOpen) return;
+    if (!isNowPlayingOpen || playlistMgr.isSheetOpen()) return;
     if (e.key === 'Escape') {
       e.preventDefault();
       closeNowPlayingView();

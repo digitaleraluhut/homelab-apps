@@ -901,4 +901,228 @@ describe('tonspur browser contract tests', () => {
       await context.close();
     }
   });
+
+  for (const viewport of [
+    { label: 'mobile 390x844', width: 390, height: 844 },
+    { label: 'desktop 1280x800', width: 1280, height: 800 },
+  ]) {
+    it(`adds the currently playing track from fullscreen Now Playing, creates a new playlist, enforces Escape/focus order, and hides on episodes/empty state at ${viewport.label}`, async (ctx) => {
+      if (!browser) {
+        ctx.skip();
+        return;
+      }
+
+      const context = await browser.newContext({
+        viewport: { width: viewport.width, height: viewport.height },
+      });
+      const page = await context.newPage();
+      const assertNoHorizontalOverflow = async () => {
+        const { scrollWidth, clientWidth } = await page.evaluate(() => ({
+          scrollWidth: document.documentElement.scrollWidth,
+          clientWidth: document.documentElement.clientWidth,
+        }));
+        expect(scrollWidth).toBeLessThanOrEqual(clientWidth);
+      };
+
+      const emitPlayerState = (currentTrack: Record<string, unknown> | null) =>
+        page.evaluate((track) => {
+          (window as any).__fakeSpotifyPlayer.emit('player_state_changed', {
+            paused: false,
+            position: 42_000,
+            duration: 215_000,
+            track_window: {
+              current_track: track,
+            },
+          });
+        }, currentTrack);
+
+      const track1 = {
+        id: 'track-1',
+        uri: 'spotify:track:track-1',
+        type: 'track',
+        media_type: 'audio',
+        name: 'Midnight Signal',
+        artists: [{ name: 'The Oscillators' }],
+        album: {
+          name: 'Test Patterns',
+          uri: 'spotify:album:album-1',
+          images: [{ url: `${fake.baseUrl}/art/album-1-640.svg`, width: 640, height: 640 }],
+        },
+      };
+      const track2 = {
+        id: 'track-2',
+        uri: 'spotify:track:track-2',
+        type: 'track',
+        media_type: 'audio',
+        name: 'Analog Drift',
+        artists: [{ name: 'The Oscillators' }],
+        album: {
+          name: 'Test Patterns',
+          uri: 'spotify:album:album-1',
+          images: [{ url: `${fake.baseUrl}/art/album-1-640.svg`, width: 640, height: 640 }],
+        },
+      };
+      const audioEpisode = {
+        id: 'ep-audio-1',
+        uri: 'spotify:episode:ep-audio-1',
+        type: 'episode',
+        media_type: 'audio',
+        name: 'Episode 1: Tape Hiss',
+        artists: [],
+        album: { name: 'Quiet Frequencies', images: [] },
+      };
+
+      try {
+        await signIn(page);
+
+        const dialog = page.locator('#now-playing-dialog');
+        const addBtn = page.locator('#np-add-to-playlist-btn');
+        const menu = page.locator('[data-testid="add-to-playlist-menu"]');
+        const createDialog = page.locator('[data-testid="create-playlist-dialog"]');
+
+        // 1. In "Nothing playing" state, the add-to-playlist button is hidden.
+        await page.click('#now-playing-trigger');
+        await dialog.waitFor({ state: 'visible' });
+        expect(await addBtn.isVisible()).toBe(false);
+
+        // 2. When a music track plays, the button appears with the required aria-label.
+        await emitPlayerState(track1);
+        await addBtn.waitFor({ state: 'visible' });
+        expect(await addBtn.getAttribute('aria-label')).toBe('Zu Playlist hinzufügen');
+        await assertNoHorizontalOverflow();
+
+        // 3. Clicking '+' opens the reused playlist picker sheet ABOVE the fullscreen dialog.
+        await addBtn.click();
+        await menu.waitFor({ state: 'visible' });
+        await menu.locator('[data-testid="menu-playlist-item"]', { hasText: 'My Evening Queue' }).waitFor();
+        await assertNoHorizontalOverflow();
+
+        const zLayers = await page.evaluate(() => ({
+          dialogZ: Number(getComputedStyle(document.querySelector('#now-playing-dialog')!).zIndex),
+          sheetZ: Number(getComputedStyle(document.querySelector('.pl-sheet-backdrop')!).zIndex),
+        }));
+        expect(zLayers.sheetZ).toBeGreaterThan(zLayers.dialogZ);
+
+        const menuText = (await menu.textContent()) || '';
+        expect(menuText).toContain('Midnight Signal');
+        expect(menuText).toContain('My Evening Queue');
+        expect(menuText).not.toContain('Shared Chill');
+        expect(menuText).not.toContain('Editorial Mix');
+        expect(await menu.locator('[data-testid="menu-new-playlist-btn"]').count()).toBe(1);
+
+        // Tab stays trapped inside the sheet and is not hijacked by the underlying Now Playing dialog.
+        for (let i = 0; i < 4; i++) {
+          await page.keyboard.press('Tab');
+          const insideSheet = await page.evaluate(() =>
+            Boolean(document.querySelector('.pl-sheet')?.contains(document.activeElement)),
+          );
+          expect(insideSheet).toBe(true);
+        }
+
+        // 4. Escape order: 1st Escape closes only the sheet & returns focus to the '+' button;
+        //    2nd Escape closes the fullscreen Now Playing dialog & returns focus to trigger.
+        await page.keyboard.press('Escape');
+        await menu.waitFor({ state: 'hidden' });
+        expect(await dialog.isVisible()).toBe(true);
+        expect(await page.evaluate(() => document.activeElement?.id)).toBe('np-add-to-playlist-btn');
+
+        await page.keyboard.press('Escape');
+        await dialog.waitFor({ state: 'hidden' });
+        expect(await page.evaluate(() => document.activeElement?.id)).toBe('now-playing-trigger');
+
+        // 5. Re-open fullscreen Now Playing and add the current track to an existing own playlist.
+        await page.click('#now-playing-trigger');
+        await dialog.waitFor({ state: 'visible' });
+        await addBtn.click();
+        await menu.locator('[data-testid="menu-playlist-item"]', { hasText: 'My Evening Queue' }).click();
+
+        await menu.waitFor({ state: 'hidden' });
+        expect(await dialog.isVisible()).toBe(true);
+        expect(await page.evaluate(() => document.activeElement?.id)).toBe('np-add-to-playlist-btn');
+        const okNotice = page.locator('[data-testid="playlist-action-ok"]');
+        await okNotice.waitFor({ state: 'visible' });
+        expect(fake.playlistMutations.at(-1)).toMatchObject({
+          action: 'add',
+          playlistId: 'playlist-ok',
+          uris: ['spotify:track:track-1'],
+        });
+        await okNotice.getByRole('button', { name: 'Dismiss' }).click();
+
+        // 6. Track change updates the target URI; create a new playlist from inside the sheet.
+        await emitPlayerState(track2);
+        expect(await page.textContent('#np-title')).toBe('Analog Drift');
+        await addBtn.click();
+        await menu.waitFor({ state: 'visible' });
+        expect(await menu.textContent()).toContain('Analog Drift');
+
+        // Opening "Neue Playlist…" and pressing Escape still returns focus to the '+' button.
+        await menu.locator('[data-testid="menu-new-playlist-btn"]').click();
+        await createDialog.waitFor({ state: 'visible' });
+        await page.keyboard.press('Escape');
+        await createDialog.waitFor({ state: 'hidden' });
+        expect(await dialog.isVisible()).toBe(true);
+        expect(await page.evaluate(() => document.activeElement?.id)).toBe('np-add-to-playlist-btn');
+
+        // Create the playlist and verify Track 2's URI is added.
+        await addBtn.click();
+        await menu.locator('[data-testid="menu-new-playlist-btn"]').click();
+        await createDialog.waitFor({ state: 'visible' });
+        await page.fill('[data-testid="playlist-name-input"]', 'Vollbild Mix');
+        await page.click('[data-testid="playlist-create-submit"]');
+
+        await createDialog.waitFor({ state: 'hidden' });
+        expect(await dialog.isVisible()).toBe(true);
+        expect(await page.evaluate(() => document.activeElement?.id)).toBe('np-add-to-playlist-btn');
+        await page.waitForFunction(
+          () => document.querySelector('[data-testid="playlist-action-ok"]')?.textContent?.includes('Vollbild Mix'),
+        );
+        expect(fake.playlistMutations.slice(-2)).toMatchObject([
+          { action: 'create', body: { name: 'Vollbild Mix', public: false } },
+          { action: 'add', uris: ['spotify:track:track-2'] },
+        ]);
+        await okNotice.getByRole('button', { name: 'Dismiss' }).click();
+
+        // 7. Episodes and missing tracks hide the '+' button.
+        await emitPlayerState(audioEpisode);
+        expect(await addBtn.isVisible()).toBe(false);
+
+        await emitPlayerState(track1);
+        await addBtn.waitFor({ state: 'visible' });
+
+        await emitPlayerState(null);
+        expect(await addBtn.isVisible()).toBe(false);
+
+        // 8. Missing write scopes and 403 surface the same relogin notice visibly over the dialog.
+        await emitPlayerState(track1);
+        await addBtn.waitFor({ state: 'visible' });
+
+        await page.evaluate(() => {
+          const s = JSON.parse(sessionStorage.getItem('tonspur_session') || '{}');
+          s.scope = 'streaming user-read-email playlist-read-private';
+          sessionStorage.setItem('tonspur_session', JSON.stringify(s));
+        });
+        const mutationsBefore = fake.playlistMutations.length;
+        await addBtn.click();
+        const scopeNotice = page.locator('[data-testid="playlist-scope-notice"]');
+        await scopeNotice.waitFor({ state: 'visible' });
+        expect(await scopeNotice.textContent()).toContain('Für Playlist-Bearbeitung bitte neu anmelden');
+        expect(await menu.isVisible()).toBe(false);
+        expect(fake.playlistMutations).toHaveLength(mutationsBefore);
+        await scopeNotice.getByRole('button', { name: 'Dismiss' }).click();
+
+        await page.evaluate(() => {
+          const s = JSON.parse(sessionStorage.getItem('tonspur_session') || '{}');
+          s.scope = 'streaming playlist-read-private playlist-modify-private playlist-modify-public';
+          sessionStorage.setItem('tonspur_session', JSON.stringify(s));
+        });
+        fake.forceNextPlaylistForbidden = true;
+        await addBtn.click();
+        await menu.locator('[data-testid="menu-playlist-item"]', { hasText: 'My Evening Queue' }).click();
+        await scopeNotice.waitFor({ state: 'visible' });
+        expect(await scopeNotice.textContent()).toContain('Für Playlist-Bearbeitung bitte neu anmelden');
+      } finally {
+        await context.close();
+      }
+    });
+  }
 });

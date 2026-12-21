@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 // @ts-expect-error Plain browser ES modules without .d.ts declarations
 import { SCOPES } from '../web/pkce.js';
 // @ts-expect-error Plain browser ES modules without .d.ts declarations
-import { hasPlaylistWriteScopes, isEditablePlaylist } from '../web/playlists.js';
+import { hasPlaylistWriteScopes, isAddableTrack, isEditablePlaylist } from '../web/playlists.js';
 import {
   SpotifyApiError,
   addItemsToPlaylist,
@@ -73,6 +73,17 @@ describe('playlist OAuth scopes and ownership helpers', () => {
     expect(isEditablePlaylist({ owner: { id: 'someone-else' }, collaborative: false }, me)).toBe(false);
     expect(isEditablePlaylist({ owner: { id: 'user-1' }, collaborative: false }, null)).toBe(false);
     expect(isEditablePlaylist(null, me)).toBe(false);
+  });
+
+  it('allows only non-local Spotify music tracks in isAddableTrack', () => {
+    expect(isAddableTrack({ uri: 'spotify:track:t1', type: 'track', name: 'Song' })).toBe(true);
+    expect(isAddableTrack({ uri: 'spotify:track:t1' })).toBe(true);
+    expect(isAddableTrack({ uri: 'spotify:track:t1', type: 'track', is_local: true })).toBe(false);
+    expect(isAddableTrack({ uri: 'spotify:episode:ep1', type: 'episode', media_type: 'audio' })).toBe(false);
+    expect(isAddableTrack({ uri: 'spotify:episode:ep1' })).toBe(false);
+    expect(isAddableTrack({ uri: 'spotify:local:a:b:c:120', type: 'track' })).toBe(false);
+    expect(isAddableTrack({ type: 'track', name: 'No URI' })).toBe(false);
+    expect(isAddableTrack(null)).toBe(false);
   });
 });
 

@@ -28,6 +28,12 @@ export function isEditablePlaylist(playlist, currentUser) {
   return playlist.owner?.id === userId;
 }
 
+export function isAddableTrack(track) {
+  if (!track || !track.uri || track.is_local) return false;
+  if (track.type && track.type !== 'track') return false;
+  return String(track.uri).startsWith('spotify:track:');
+}
+
 function createTrashSvg() {
   const ns = 'http://www.w3.org/2000/svg';
   const svg = document.createElementNS(ns, 'svg');
@@ -56,8 +62,13 @@ export function createPlaylistManager({
 }) {
   let activeBackdrop = null;
   let activeKeyHandler = null;
+  let activeReturnFocusEl = null;
 
-  function closeSheet() {
+  function isSheetOpen() {
+    return Boolean(activeBackdrop && activeBackdrop.isConnected);
+  }
+
+  function closeSheet({ restoreFocus = true } = {}) {
     if (activeBackdrop) {
       activeBackdrop.remove();
       activeBackdrop = null;
@@ -65,6 +76,17 @@ export function createPlaylistManager({
     if (activeKeyHandler) {
       document.removeEventListener('keydown', activeKeyHandler);
       activeKeyHandler = null;
+    }
+    const focusTarget = activeReturnFocusEl;
+    activeReturnFocusEl = null;
+    if (
+      restoreFocus &&
+      focusTarget &&
+      focusTarget.isConnected &&
+      !focusTarget.hidden &&
+      !focusTarget.disabled
+    ) {
+      focusTarget.focus();
     }
   }
 
@@ -84,8 +106,15 @@ export function createPlaylistManager({
     handleError(err);
   }
 
-  function openSheet({ title, subtitle = '', testId, buildBody }) {
-    closeSheet();
+  function openSheet({ title, subtitle = '', testId, buildBody, returnFocusTo = null }) {
+    const inheritedFocusEl = isSheetOpen() ? activeReturnFocusEl : null;
+    closeSheet({ restoreFocus: false });
+
+    const active = document.activeElement;
+    activeReturnFocusEl =
+      returnFocusTo ||
+      inheritedFocusEl ||
+      (active instanceof HTMLElement && active !== document.body ? active : null);
 
     const backdrop = document.createElement('div');
     backdrop.className = 'pl-sheet-backdrop';
@@ -124,7 +153,7 @@ export function createPlaylistManager({
     closeBtn.setAttribute('aria-label', 'Schließen');
     closeBtn.dataset.testid = 'sheet-close-btn';
     closeBtn.textContent = '×';
-    closeBtn.addEventListener('click', closeSheet);
+    closeBtn.addEventListener('click', () => closeSheet());
 
     header.append(titleWrap, closeBtn);
 
@@ -137,19 +166,48 @@ export function createPlaylistManager({
     document.body.appendChild(backdrop);
     activeBackdrop = backdrop;
 
+    if (!sheet.contains(document.activeElement)) {
+      const initialFocus = body.querySelector('input, button') || closeBtn;
+      initialFocus.focus();
+    }
+
     activeKeyHandler = (e) => {
-      if (e.key === 'Escape') closeSheet();
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        closeSheet();
+        return;
+      }
+      if (e.key === 'Tab') {
+        const focusables = [...sheet.querySelectorAll('button, input, [tabindex]')].filter(
+          (el) => !el.hidden && !el.disabled && el.offsetParent !== null,
+        );
+        if (focusables.length === 0) return;
+        const first = focusables[0];
+        const last = focusables[focusables.length - 1];
+        if (!sheet.contains(document.activeElement)) {
+          e.preventDefault();
+          (e.shiftKey ? last : first).focus();
+        } else if (e.shiftKey && document.activeElement === first) {
+          e.preventDefault();
+          last.focus();
+        } else if (!e.shiftKey && document.activeElement === last) {
+          e.preventDefault();
+          first.focus();
+        }
+      }
     };
     document.addEventListener('keydown', activeKeyHandler);
   }
 
-  function openCreatePlaylistDialog({ trackToAdd = null } = {}) {
+  function openCreatePlaylistDialog({ trackToAdd = null, returnFocusTo = null } = {}) {
     if (!ensureWriteScope()) return;
 
     openSheet({
       title: 'Neue Playlist',
       subtitle: trackToAdd ? `Titel „${trackToAdd.name}“ wird hinzugefügt` : '',
       testId: 'create-playlist-dialog',
+      returnFocusTo,
       buildBody: (body) => {
         const form = document.createElement('form');
         form.className = 'pl-form';
@@ -187,7 +245,7 @@ export function createPlaylistManager({
         cancelBtn.type = 'button';
         cancelBtn.className = 'btn btn-secondary btn-sm';
         cancelBtn.textContent = 'Abbrechen';
-        cancelBtn.addEventListener('click', closeSheet);
+        cancelBtn.addEventListener('click', () => closeSheet());
 
         const submitBtn = document.createElement('button');
         submitBtn.type = 'submit';
@@ -235,13 +293,7 @@ export function createPlaylistManager({
     });
   }
 
-  function isAddableTrack(track) {
-    if (!track || !track.uri) return false;
-    if (track.type && track.type !== 'track') return false;
-    return String(track.uri).startsWith('spotify:track:');
-  }
-
-  function openAddToPlaylistMenu(track) {
+  function openAddToPlaylistMenu(track, { returnFocusTo = null } = {}) {
     if (!isAddableTrack(track)) return;
     if (!ensureWriteScope()) return;
 
@@ -249,6 +301,7 @@ export function createPlaylistManager({
       title: 'Zu Playlist hinzufügen',
       subtitle: track.name,
       testId: 'add-to-playlist-menu',
+      returnFocusTo,
       buildBody: (body) => {
         const newBtn = document.createElement('button');
         newBtn.type = 'button';
@@ -319,13 +372,14 @@ export function createPlaylistManager({
     });
   }
 
-  function openDeletePlaylistDialog(playlist) {
+  function openDeletePlaylistDialog(playlist, { returnFocusTo = null } = {}) {
     if (!playlist?.id || !isEditablePlaylist(playlist, getCurrentUser())) return;
     if (!ensureWriteScope()) return;
 
     openSheet({
       title: 'Playlist löschen?',
       testId: 'delete-playlist-dialog',
+      returnFocusTo,
       buildBody: (body) => {
         const msg = document.createElement('p');
         msg.className = 'pl-confirm-text';
@@ -338,7 +392,7 @@ export function createPlaylistManager({
         cancelBtn.type = 'button';
         cancelBtn.className = 'btn btn-secondary btn-sm';
         cancelBtn.textContent = 'Abbrechen';
-        cancelBtn.addEventListener('click', closeSheet);
+        cancelBtn.addEventListener('click', () => closeSheet());
 
         const confirmBtn = document.createElement('button');
         confirmBtn.type = 'button';
@@ -391,7 +445,7 @@ export function createPlaylistManager({
     btn.textContent = '+';
     btn.addEventListener('click', (e) => {
       e.stopPropagation();
-      openAddToPlaylistMenu(track);
+      openAddToPlaylistMenu(track, { returnFocusTo: btn });
     });
     return btn;
   }
@@ -430,7 +484,7 @@ export function createPlaylistManager({
     }
     btn.addEventListener('click', (e) => {
       e.stopPropagation();
-      openDeletePlaylistDialog(playlist);
+      openDeletePlaylistDialog(playlist, { returnFocusTo: btn });
     });
     return btn;
   }
@@ -444,7 +498,7 @@ export function createPlaylistManager({
     createBtn.className = 'btn btn-primary btn-sm';
     createBtn.dataset.testid = 'new-playlist-btn';
     createBtn.textContent = '+ Neue Playlist';
-    createBtn.addEventListener('click', () => openCreatePlaylistDialog());
+    createBtn.addEventListener('click', () => openCreatePlaylistDialog({ returnFocusTo: createBtn }));
 
     bar.appendChild(createBtn);
     return bar;
@@ -452,6 +506,8 @@ export function createPlaylistManager({
 
   return {
     closeSheet,
+    isSheetOpen,
+    isAddableTrack,
     canEditPlaylist: (playlist) => isEditablePlaylist(playlist, getCurrentUser()),
     createAddToPlaylistButton,
     createRemoveFromPlaylistButton,
