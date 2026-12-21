@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 // Unit tests for playlist auto-advance detection, context queue resolution,
 // iOS Safari activation/autoplay handling, and audio-only kill-switch invariants.
 import {
+  computePlaybackPosition,
   createPlayerController,
   hasLikelyEnded,
   resolveNextAdvanceAction,
@@ -103,6 +104,36 @@ describe('hasLikelyEnded', () => {
     const midTrack = { uri: TRACK_1.uri, id: TRACK_1.id, duration: 215_000, position: 45_000, maxPosition: 45_000, timestamp: 10_000 };
     expect(hasLikelyEnded(midTrack, null, 11_000)).toBe(false);
     expect(hasLikelyEnded(midTrack, null, 10_000 + 170_000)).toBe(true);
+  });
+});
+
+describe('computePlaybackPosition', () => {
+  it('advances while playing, stays fixed when paused, and clamps to duration', () => {
+    expect(computePlaybackPosition(null, 5000)).toBe(0);
+    expect(
+      computePlaybackPosition(
+        { hasTrack: false, paused: false, durationMs: 200_000, basePositionMs: 10_000, baseTimestampMs: 1000 },
+        5000,
+      ),
+    ).toBe(0);
+    expect(
+      computePlaybackPosition(
+        { hasTrack: true, paused: true, durationMs: 200_000, basePositionMs: 45_000, baseTimestampMs: 1000 },
+        10_000,
+      ),
+    ).toBe(45_000);
+    expect(
+      computePlaybackPosition(
+        { hasTrack: true, paused: false, durationMs: 200_000, basePositionMs: 45_000, baseTimestampMs: 1000 },
+        4500,
+      ),
+    ).toBe(48_500);
+    expect(
+      computePlaybackPosition(
+        { hasTrack: true, paused: false, durationMs: 200_000, basePositionMs: 198_000, baseTimestampMs: 1000 },
+        10_000,
+      ),
+    ).toBe(200_000);
   });
 });
 
@@ -446,5 +477,94 @@ describe('createPlayerController auto-advance and kill-switch invariants', () =>
     expect(onBlocked).toHaveBeenCalledTimes(1);
     expect(onTrackEnded).not.toHaveBeenCalled();
     expect(onAutoplayFailed).not.toHaveBeenCalled();
+  });
+
+  it('still auto-advances when seeking near track end without any intermediate player_state_changed', async () => {
+    const onTrackEnded = vi.fn();
+    const ctrl = createPlayerController(TEST_CONFIG, { onTrackEnded, autoAdvanceDelayMs: 200 });
+    await ctrl.init();
+
+    // Track 1 is playing near the beginning.
+    lastPlayer!.emit('player_state_changed', {
+      paused: false,
+      position: 10_000,
+      duration: 215_000,
+      timestamp: Date.now(),
+      context: { uri: 'spotify:playlist:pl-1' },
+      track_window: { current_track: TRACK_1, next_tracks: [TRACK_2], previous_tracks: [] },
+    });
+
+    // User seeks 5s before end; SDK emits NO player_state_changed for the seek.
+    await ctrl.seek(210_000);
+
+    // 5s later the track finishes and SDK settles at paused@0.
+    vi.advanceTimersByTime(5000);
+    lastPlayer!.emit('player_state_changed', {
+      paused: true,
+      position: 0,
+      duration: 215_000,
+      timestamp: Date.now(),
+      context: { uri: 'spotify:playlist:pl-1' },
+      track_window: { current_track: TRACK_1, next_tracks: [TRACK_2], previous_tracks: [TRACK_1] },
+    });
+
+    vi.advanceTimersByTime(250);
+    expect(onTrackEnded).toHaveBeenCalledTimes(1);
+    expect(onTrackEnded.mock.calls[0][0].finishedTrack.uri).toBe(TRACK_1.uri);
+  });
+
+  it('also auto-advances on state=null after seeking near end once remaining duration elapses', async () => {
+    const onTrackEnded = vi.fn();
+    const ctrl = createPlayerController(TEST_CONFIG, { onTrackEnded, autoAdvanceDelayMs: 200 });
+    await ctrl.init();
+
+    lastPlayer!.emit('player_state_changed', {
+      paused: false,
+      position: 10_000,
+      duration: 215_000,
+      timestamp: Date.now(),
+      context: { uri: 'spotify:playlist:pl-1' },
+      track_window: { current_track: TRACK_1, next_tracks: [TRACK_2], previous_tracks: [] },
+    });
+
+    await ctrl.seek(210_000);
+    vi.advanceTimersByTime(5000);
+    lastPlayer!.emit('player_state_changed', null);
+
+    vi.advanceTimersByTime(250);
+    expect(onTrackEnded).toHaveBeenCalledTimes(1);
+    expect(onTrackEnded.mock.calls[0][0].finishedTrack.uri).toBe(TRACK_1.uri);
+  });
+
+  it('does NOT start playback or auto-advance when seeking while paused', async () => {
+    const onTrackEnded = vi.fn();
+    const ctrl = createPlayerController(TEST_CONFIG, { onTrackEnded, autoAdvanceDelayMs: 200 });
+    await ctrl.init();
+
+    lastPlayer!.emit('player_state_changed', {
+      paused: true,
+      position: 30_000,
+      duration: 215_000,
+      timestamp: Date.now(),
+      context: { uri: 'spotify:playlist:pl-1' },
+      track_window: { current_track: TRACK_1, next_tracks: [TRACK_2], previous_tracks: [] },
+    });
+
+    await ctrl.seek(210_000);
+    vi.advanceTimersByTime(6000);
+    lastPlayer!.emit('player_state_changed', {
+      paused: true,
+      position: 0,
+      duration: 215_000,
+      timestamp: Date.now(),
+      context: { uri: 'spotify:playlist:pl-1' },
+      track_window: { current_track: TRACK_1, next_tracks: [TRACK_2], previous_tracks: [TRACK_1] },
+    });
+
+    vi.advanceTimersByTime(500);
+    expect(lastPlayer!.resumes).toBe(0);
+    expect(lastPlayer!.toggles).toBe(0);
+    expect(lastPlayer!.nexts).toBe(0);
+    expect(onTrackEnded).not.toHaveBeenCalled();
   });
 });

@@ -174,6 +174,8 @@ const FAKE_SDK_SCRIPT = `(() => {
     }
 
     async seek(pos) {
+      // Deliberately emit NO player_state_changed event here: the real Spotify Web Playback SDK
+      // (especially on iOS Safari) does not reliably emit an event after seek().
       log.seeks.push(pos);
     }
 
