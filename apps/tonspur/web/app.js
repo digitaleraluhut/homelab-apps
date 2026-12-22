@@ -11,10 +11,18 @@ import {
 } from './pkce.js';
 import {
   AUTOPLAY_RETRY_HINT,
+  buildResumePlayPayload,
+  clearLastPlayback,
   computePlaybackPosition,
   createDeviceRecoveryCoordinator,
+  createPlaybackSnapshot,
   createPlayerController,
+  isOffsettableContextUri,
+  loadLastPlayback,
   resolveNextAdvanceAction,
+  saveLastPlayback,
+  snapshotFromServerPlayback,
+  snapshotToPausedPlayerState,
   syncContextQueue,
 } from './player.js';
 import { createPlaylistManager } from './playlists.js';
@@ -24,12 +32,14 @@ import {
   getAlbumTracks,
   getDevices,
   getMe,
+  getPlaybackState,
   getPlaylist,
   getPlaylistItems,
   getSavedAlbums,
   getSavedTracks,
   getUserPlaylists,
   isAutoplayBlockedError,
+  isDeviceNotFoundError,
   searchCatalog,
   skipToNext,
   skipToPrevious,
@@ -109,6 +119,8 @@ let previousFocusEl = null;
 let currentPlayingTrack = null;
 
 const PROGRESS_TICK_MS = 250;
+const LAST_PLAYBACK_PERSIST_INTERVAL_MS = 5_000;
+let lastPlaybackPersistAt = 0;
 const playbackClock = {
   hasTrack: false,
   paused: true,
@@ -162,6 +174,59 @@ function renderProgress(positionMs, durationMs = playbackClock.durationMs, { ski
   }
 }
 
+function persistLastPlayback({ force = false } = {}) {
+  if (!lastKnownPlayback?.track) return;
+  const now = Date.now();
+  if (!force && now - lastPlaybackPersistAt < LAST_PLAYBACK_PERSIST_INTERVAL_MS) {
+    return;
+  }
+  const pos = Math.max(
+    0,
+    Math.round(
+      playbackClock.hasTrack ? computePlaybackPosition(playbackClock, now) : lastKnownPlayback.positionMs || 0,
+    ),
+  );
+  lastKnownPlayback.positionMs = pos;
+  const snapshot = createPlaybackSnapshot({
+    track: lastKnownPlayback.track,
+    contextUri: lastKnownPlayback.contextUri,
+    positionMs: pos,
+    durationMs: lastKnownPlayback.durationMs || playbackClock.durationMs || 0,
+    queue: activeContextQueue,
+    userId: currentUser?.id || null,
+    savedAt: now,
+  });
+  if (snapshot && saveLastPlayback(snapshot)) {
+    lastPlaybackPersistAt = now;
+  }
+}
+
+function applyRestoredSnapshot(snapshot) {
+  if (!snapshot?.track) return;
+  lastKnownPlayback = {
+    trackUri: snapshot.track.uri,
+    track: snapshot.track,
+    contextUri: snapshot.contextUri || null,
+    positionMs: snapshot.positionMs || 0,
+    durationMs: snapshot.durationMs || snapshot.track.duration_ms || 0,
+    nextTracks: [],
+    previousTracks: [],
+  };
+  if (snapshot.queue) {
+    activeContextQueue = snapshot.queue;
+  } else if (isOffsettableContextUri(snapshot.contextUri)) {
+    activeContextQueue = {
+      contextUri: snapshot.contextUri,
+      uris: null,
+      index: 0,
+      hasMore: true,
+    };
+  } else {
+    activeContextQueue = null;
+  }
+  updateNowPlaying(snapshotToPausedPlayerState(snapshot));
+}
+
 function tickProgress() {
   if (!playbackClock.hasTrack || playbackClock.paused) {
     stopProgressTimer();
@@ -170,6 +235,7 @@ function tickProgress() {
   if (playbackClock.activeScrubSlider) return;
   const pos = computePlaybackPosition(playbackClock);
   renderProgress(pos);
+  persistLastPlayback();
   if (playbackClock.durationMs > 0 && pos >= playbackClock.durationMs) {
     stopProgressTimer();
   }
@@ -202,10 +268,13 @@ function commitSeek(targetPositionMs) {
   }
   if (lastKnownPlayback) {
     lastKnownPlayback.positionMs = clampedPos;
+    persistLastPlayback({ force: true });
   }
   renderProgress(clampedPos, safeDuration);
   syncProgressTimer();
-  Promise.resolve(playerCtrl?.seek(clampedPos)).catch(() => {});
+  if (playerCtrl?.hasLiveState()) {
+    Promise.resolve(playerCtrl.seek(clampedPos)).catch(() => {});
+  }
 }
 
 function bindSeekSlider(slider) {
@@ -352,6 +421,7 @@ function handleError(err) {
   }
   if (err instanceof SpotifyApiError && err.status === 401) {
     clearSession();
+    clearLastPlayback();
     showSignedOut();
     showNotice('Your Spotify session expired. Please sign in again.', 'error', 'auth-error');
     return;
@@ -426,9 +496,11 @@ function buildRestorePayload(kind = 'current') {
     const nextCandidate = known?.nextTracks?.[0] || null;
     if (nextCandidate?.uri && !checkPlaybackTrack(nextCandidate).blocked) {
       return {
-        payload: known.contextUri
+        payload: isOffsettableContextUri(known.contextUri)
           ? { context_uri: known.contextUri, offset: { uri: nextCandidate.uri } }
           : { uris: [nextCandidate.uri] },
+        fallbackUri: nextCandidate.uri,
+        positionMs: 0,
       };
     }
     return null;
@@ -449,6 +521,8 @@ function buildRestorePayload(kind = 'current') {
           position_ms: 0,
         },
         nextIndex: prevIdx,
+        fallbackUri: queue.uris[prevIdx],
+        positionMs: 0,
       };
     }
     const prevCandidate =
@@ -457,17 +531,24 @@ function buildRestorePayload(kind = 'current') {
         : null;
     if (prevCandidate?.uri && !checkPlaybackTrack(prevCandidate).blocked) {
       return {
-        payload: known.contextUri
+        payload: isOffsettableContextUri(known.contextUri)
           ? { context_uri: known.contextUri, offset: { uri: prevCandidate.uri } }
           : { uris: [prevCandidate.uri] },
+        fallbackUri: prevCandidate.uri,
+        positionMs: 0,
       };
     }
     if (known?.trackUri) {
-      return {
-        payload: known.contextUri
-          ? { context_uri: known.contextUri, offset: { uri: known.trackUri }, position_ms: 0 }
-          : { uris: [known.trackUri], position_ms: 0 },
-      };
+      const payload = buildResumePlayPayload({
+        trackUri: known.trackUri,
+        contextUri: known.contextUri,
+        positionMs: 0,
+        durationMs: known.durationMs || 0,
+        track: known.track || null,
+      });
+      if (payload) {
+        return { payload, fallbackUri: known.trackUri, positionMs: 0 };
+      }
     }
     return null;
   }
@@ -477,11 +558,20 @@ function buildRestorePayload(kind = 'current') {
       0,
       Math.round(playbackClock.hasTrack ? computePlaybackPosition(playbackClock) : known.positionMs || 0),
     );
-    return {
-      payload: known.contextUri
-        ? { context_uri: known.contextUri, offset: { uri: known.trackUri }, position_ms: pos }
-        : { uris: [known.trackUri], position_ms: pos },
-    };
+    const payload = buildResumePlayPayload({
+      trackUri: known.trackUri,
+      contextUri: known.contextUri,
+      positionMs: pos,
+      durationMs: known.durationMs || playbackClock.durationMs || 0,
+      track: known.track || null,
+    });
+    if (payload) {
+      return {
+        payload,
+        fallbackUri: known.trackUri,
+        positionMs: payload.position_ms ?? pos,
+      };
+    }
   }
 
   if (lastPlayRequest?.payload) {
@@ -538,7 +628,10 @@ async function playPayload(payload, queue = null) {
   }
 }
 
-async function restoreAndRunTransport(kind, { wasAutoplayBlocked = false, forceReconnect = false } = {}) {
+async function restoreAndRunTransport(
+  kind,
+  { wasAutoplayBlocked = false, forceReconnect = false, preferStartPlayback = false } = {},
+) {
   if (!playerCtrl || !recovery) return;
   try {
     if (forceReconnect) {
@@ -551,7 +644,15 @@ async function restoreAndRunTransport(kind, { wasAutoplayBlocked = false, forceR
       await recovery.ensureDevice({ activate: true, transfer: false });
     }
     const sdkState = await playerCtrl.getCurrentState();
-    if (sdkState?.track_window?.current_track && !sdkState.blocked) {
+    const sdkTrack = sdkState?.track_window?.current_track || null;
+    const canUseSdkTransport = Boolean(
+      !preferStartPlayback &&
+        sdkTrack?.uri &&
+        !sdkState?.blocked &&
+        !checkPlaybackTrack(sdkTrack).blocked &&
+        !(kind === 'togglePlay' && sdkState.paused && sdkState.disallows?.resuming),
+    );
+    if (canUseSdkTransport) {
       if (kind === 'togglePlay') {
         if (wasAutoplayBlocked && sdkState.paused) {
           await playerCtrl.resume();
@@ -576,16 +677,33 @@ async function restoreAndRunTransport(kind, { wasAutoplayBlocked = false, forceR
       if (typeof restored.nextIndex === 'number' && activeContextQueue) {
         activeContextQueue = { ...activeContextQueue, index: restored.nextIndex };
       }
-      playerCtrl.notePlaybackRequest();
-      await recovery.executeWithDeviceRecovery(
-        async (deviceId, { isRetry }) => {
-          if (isRetry && !playerCtrl.isActivated()) {
-            pendingRecoveryPlay = { payload: restored.payload, at: Date.now() };
-          }
-          await startPlayback(config, deviceId, restored.payload);
-        },
-        { activate: true },
-      );
+      const startWithPayload = (payload) => {
+        playerCtrl.notePlaybackRequest();
+        return recovery.executeWithDeviceRecovery(
+          async (deviceId, { isRetry }) => {
+            if (isRetry && !playerCtrl.isActivated()) {
+              pendingRecoveryPlay = { payload, at: Date.now() };
+            }
+            await startPlayback(config, deviceId, payload);
+          },
+          { activate: true },
+        );
+      };
+      try {
+        await startWithPayload(restored.payload);
+      } catch (err) {
+        const contextRejected =
+          err instanceof SpotifyApiError &&
+          (err.status === 400 || (err.status === 404 && !isDeviceNotFoundError(err)));
+        if (contextRejected && restored.payload.context_uri && restored.fallbackUri) {
+          await startWithPayload({
+            uris: [restored.fallbackUri],
+            position_ms: restored.positionMs ?? 0,
+          });
+        } else {
+          throw err;
+        }
+      }
       return;
     }
 
@@ -644,8 +762,20 @@ function handleTogglePlay() {
   if (!playerCtrl || !recovery) return;
 
   if (playerCtrl.hasLiveState() && !playerCtrl.isReconnecting()) {
+    const liveState = playerCtrl.getLastState();
+    if (
+      !wasAutoplayBlocked &&
+      liveState?.paused &&
+      (!playerCtrl.isActivated() || Boolean(liveState.disallows?.resuming))
+    ) {
+      // Cold-transferred paused state on a fresh, never-activated SDK device (e.g. after app
+      // restart on iOS): unlock audio synchronously and explicitly start on our own device_id.
+      playerCtrl.activateElement();
+      restoreAndRunTransport('togglePlay', { wasAutoplayBlocked, preferStartPlayback: true });
+      return;
+    }
     const callFn =
-      wasAutoplayBlocked && playerCtrl.getLastState()?.paused
+      wasAutoplayBlocked && liveState?.paused
         ? () => playerCtrl.resume()
         : () => playerCtrl.togglePlay();
     runSyncTransportCall(callFn, 'togglePlay', { wasAutoplayBlocked });
@@ -1340,11 +1470,36 @@ function updateNowPlaying(state) {
   syncProgressTimer();
 }
 
+function resetNowPlayingUi() {
+  els.nowTitle.textContent = 'Nothing playing';
+  els.nowSubtitle.textContent = '';
+  els.nowArt.hidden = true;
+  els.nowArt.removeAttribute('src');
+  els.nowAlbum.hidden = true;
+  els.nowAlbum.textContent = '';
+  els.nowAlbum.onclick = null;
+  els.npTitle.textContent = 'Nothing playing';
+  els.npSubtitle.textContent = '';
+  els.npArt.hidden = true;
+  els.npArt.removeAttribute('src');
+  els.npArtPlaceholder.hidden = false;
+  els.npBackdropImg.hidden = true;
+  els.npBackdropImg.removeAttribute('src');
+  els.npAlbum.hidden = true;
+  els.npAlbum.textContent = '';
+  els.npAlbum.onclick = null;
+  setPlayPause(true);
+  renderProgress(0, 0);
+}
+
 function showSignedOut() {
   closeNowPlayingView({ restoreFocus: false });
   playlistMgr.closeSheet({ restoreFocus: false });
   resetPlaybackClock();
+  resetNowPlayingUi();
   setNowPlayingAddableTrack(null);
+  clearLastPlayback();
+  lastPlaybackPersistAt = 0;
   currentUser = null;
   currentDetailPlaylistId = null;
   activeContextQueue = null;
@@ -1393,6 +1548,27 @@ async function enterSignedInApp() {
     return;
   }
 
+  // Restore last played track (display only, never autoplay). Prefer localStorage, fall back
+  // to Spotify's server-side playback state (GET /me/player, already covered by existing scopes).
+  const expectedUserId = currentUser?.id || null;
+  const savedPlayback = loadLastPlayback({ userId: expectedUserId });
+  if (savedPlayback) {
+    applyRestoredSnapshot(savedPlayback);
+  } else {
+    getPlaybackState(config)
+      .then((serverState) => {
+        if ((currentUser?.id || null) !== expectedUserId) return;
+        if (playerCtrl?.hasLiveState() || lastPlayRequest || lastKnownPlayback) return;
+        const serverSnapshot = snapshotFromServerPlayback(serverState, { userId: expectedUserId });
+        if (!serverSnapshot) return;
+        applyRestoredSnapshot(serverSnapshot);
+        saveLastPlayback(serverSnapshot);
+      })
+      .catch(() => {
+        // Server-side playback fallback is best-effort; never interrupt or show errors on startup.
+      });
+  }
+
   if (recovery) {
     recovery.dispose();
     recovery = null;
@@ -1416,20 +1592,43 @@ async function enterSignedInApp() {
       setDeviceStatus('Player offline', true);
     },
     onStateChange: (state) => {
-      if (state && !state.paused && !state.blocked) {
+      if (!state) {
+        if (lastKnownPlayback?.track) {
+          playbackClock.paused = true;
+          stopProgressTimer();
+          setPlayPause(true);
+          persistLastPlayback({ force: true });
+          return;
+        }
+        updateNowPlaying(null);
+        return;
+      }
+      if (!state.paused && !state.blocked) {
         autoplayBlocked = false;
         pendingRecoveryPlay = null;
         clearAutoplayNotice();
       }
-      if (state && !state.blocked) {
+      if (!state.blocked) {
         activeContextQueue = syncContextQueue(activeContextQueue, state);
         const track = state.track_window?.current_track;
         if (track?.uri) {
+          const contextUri = state.context?.uri || activeContextQueue?.contextUri || null;
+          const positionMs = Number(state.position || 0);
+          const durationMs = Number(state.duration || track.duration_ms || 0);
+          const snapshot = createPlaybackSnapshot({
+            track,
+            contextUri,
+            positionMs,
+            durationMs,
+            queue: activeContextQueue,
+            userId: currentUser?.id || null,
+          });
           lastKnownPlayback = {
             trackUri: track.uri,
-            contextUri: state.context?.uri || activeContextQueue?.contextUri || null,
-            positionMs: Number(state.position || 0),
-            durationMs: Number(state.duration || track.duration_ms || 0),
+            track: snapshot?.track || track,
+            contextUri,
+            positionMs,
+            durationMs,
             nextTracks: Array.isArray(state.track_window?.next_tracks)
               ? state.track_window.next_tracks
               : [],
@@ -1437,6 +1636,9 @@ async function enterSignedInApp() {
               ? state.track_window.previous_tracks
               : [],
           };
+          if (snapshot && saveLastPlayback(snapshot)) {
+            lastPlaybackPersistAt = Date.now();
+          }
         }
         if (
           pendingRecoveryPlay &&
@@ -1448,11 +1650,12 @@ async function enterSignedInApp() {
           pendingRecoveryPlay = null;
           showAutoplayRetryNotice();
         }
-      } else if (state?.blocked) {
+      } else if (state.blocked) {
         autoplayBlocked = false;
         pendingRecoveryPlay = null;
         lastKnownPlayback = null;
         lastPlayRequest = null;
+        clearLastPlayback();
       }
       updateNowPlaying(state);
     },
@@ -1468,6 +1671,7 @@ async function enterSignedInApp() {
       pendingRecoveryPlay = null;
       lastKnownPlayback = null;
       lastPlayRequest = null;
+      clearLastPlayback();
       showNotice(reason, 'error', 'video-blocked-notice');
     },
     onError: (message) => {
@@ -1509,6 +1713,7 @@ function bindEvents() {
 
   els.logoutBtn.addEventListener('click', () => {
     clearSession();
+    clearLastPlayback();
     clearNotices();
     showSignedOut();
   });
@@ -1601,13 +1806,16 @@ function bindEvents() {
   bindSeekSlider(els.npSeekSlider);
 
   const handleResume = () => {
-    if (!document.hidden) {
+    if (document.hidden) {
+      persistLastPlayback({ force: true });
+    } else {
       tickProgress();
       recovery?.checkConnectionOnResume();
     }
   };
   document.addEventListener('visibilitychange', handleResume);
   window.addEventListener('pageshow', handleResume);
+  window.addEventListener('pagehide', () => persistLastPlayback({ force: true }));
 }
 
 async function boot() {

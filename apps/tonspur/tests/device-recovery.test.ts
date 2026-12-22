@@ -2,8 +2,16 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import {
   AUTOPLAY_RETRY_HINT,
+  LAST_PLAYBACK_STORAGE_KEY,
+  buildResumePlayPayload,
+  clearLastPlayback,
   createDeviceRecoveryCoordinator,
+  createPlaybackSnapshot,
   createPlayerController,
+  isOffsettableContextUri,
+  loadLastPlayback,
+  saveLastPlayback,
+  snapshotFromServerPlayback,
   // @ts-expect-error Plain browser ES modules without .d.ts declarations
 } from '../web/player.js';
 import {
@@ -474,5 +482,272 @@ describe('player reconnect, device-not-found recovery, and resume checks', () =>
     expect(rebuiltPlayer.resumes).toBe(0);
     expect(onBlocked).toHaveBeenCalledTimes(1);
     expect(onTrackEnded).not.toHaveBeenCalled();
+  });
+
+  it('reports hasLiveState=false when SDK state has no loaded current_track', async () => {
+    const ctrl = await initController();
+    expect(ctrl.hasLiveState()).toBe(false);
+
+    players[0].emit('player_state_changed', {
+      paused: true,
+      position: 0,
+      duration: 0,
+      track_window: { current_track: null, next_tracks: [], previous_tracks: [] },
+    });
+    expect(ctrl.hasLiveState()).toBe(false);
+
+    players[0].emit('player_state_changed', {
+      paused: true,
+      position: 12_000,
+      duration: 215_000,
+      track_window: {
+        current_track: { id: 't1', uri: 'spotify:track:t1', type: 'track', media_type: 'audio', name: 'Track 1' },
+        next_tracks: [],
+        previous_tracks: [],
+      },
+    });
+    expect(ctrl.hasLiveState()).toBe(true);
+  });
+});
+
+describe('last playback persistence, server fallback, resume payloads, and audio-only fail-closed guard', () => {
+  function createMemoryStorage(): Storage {
+    const store = new Map<string, string>();
+    return {
+      get length() {
+        return store.size;
+      },
+      clear() {
+        store.clear();
+      },
+      getItem(key: string) {
+        return store.has(key) ? store.get(key)! : null;
+      },
+      key(index: number) {
+        return [...store.keys()][index] ?? null;
+      },
+      removeItem(key: string) {
+        store.delete(key);
+      },
+      setItem(key: string, value: string) {
+        store.set(key, String(value));
+      },
+    };
+  }
+
+  const AUDIO_TRACK = {
+    id: 'track-1',
+    uri: 'spotify:track:track-1',
+    type: 'track',
+    media_type: 'audio',
+    name: 'Midnight Signal',
+    duration_ms: 215_000,
+    artists: [{ name: 'The Oscillators' }],
+    album: {
+      name: 'Test Patterns',
+      uri: 'spotify:album:album-1',
+      images: [{ url: 'https://img.example/640.jpg', width: 640, height: 640 }],
+    },
+  };
+
+  it('saves, loads, and clears playback snapshot with context, position, queue, and userId scoping', () => {
+    const storage = createMemoryStorage();
+    const snap = createPlaybackSnapshot({
+      track: AUDIO_TRACK,
+      contextUri: 'spotify:playlist:playlist-ok',
+      positionMs: 75_400,
+      durationMs: 215_000,
+      queue: {
+        contextUri: 'spotify:playlist:playlist-ok',
+        uris: ['spotify:track:track-1', 'spotify:track:track-2'],
+        index: 0,
+        hasMore: false,
+      },
+      userId: 'user-1',
+    });
+
+    expect(snap).toBeTruthy();
+    expect(saveLastPlayback(snap, storage)).toBe(true);
+    expect(storage.getItem(LAST_PLAYBACK_STORAGE_KEY)).toBeTruthy();
+
+    const loaded = loadLastPlayback({ userId: 'user-1', storage });
+    expect(loaded).toMatchObject({
+      userId: 'user-1',
+      contextUri: 'spotify:playlist:playlist-ok',
+      positionMs: 75_400,
+      durationMs: 215_000,
+      track: {
+        uri: 'spotify:track:track-1',
+        name: 'Midnight Signal',
+        media_type: 'audio',
+      },
+      queue: {
+        contextUri: 'spotify:playlist:playlist-ok',
+        uris: ['spotify:track:track-1', 'spotify:track:track-2'],
+        index: 0,
+      },
+    });
+
+    // Different user does not see previous user's saved track.
+    expect(loadLastPlayback({ userId: 'user-2', storage })).toBeNull();
+
+    // Sign out clears storage completely.
+    clearLastPlayback(storage);
+    expect(storage.length).toBe(0);
+    expect(loadLastPlayback({ userId: 'user-1', storage })).toBeNull();
+  });
+
+  it('rejects and purges video, non-audio, ad, or unverified episodes fail-closed from storage and server fallback', () => {
+    const storage = createMemoryStorage();
+
+    // Tampered video episode in localStorage is rejected and deleted.
+    storage.setItem(
+      LAST_PLAYBACK_STORAGE_KEY,
+      JSON.stringify({
+        version: 1,
+        userId: 'user-1',
+        track: VIDEO_EP,
+        positionMs: 10_000,
+        durationMs: 1_200_000,
+      }),
+    );
+    expect(loadLastPlayback({ userId: 'user-1', storage })).toBeNull();
+    expect(storage.getItem(LAST_PLAYBACK_STORAGE_KEY)).toBeNull();
+
+    // Persisted episode without explicit media_type === 'audio' is rejected fail-closed.
+    storage.setItem(
+      LAST_PLAYBACK_STORAGE_KEY,
+      JSON.stringify({
+        version: 1,
+        userId: 'user-1',
+        track: { id: 'ep-1', uri: 'spotify:episode:ep-1', type: 'episode', name: 'Unknown Ep' },
+        positionMs: 5_000,
+      }),
+    );
+    expect(loadLastPlayback({ userId: 'user-1', storage })).toBeNull();
+    expect(storage.getItem(LAST_PLAYBACK_STORAGE_KEY)).toBeNull();
+
+    // Server fallback (GET /me/player): accepts music tracks and audio-only show episodes, rejects video/mixed/ads/local.
+    expect(
+      snapshotFromServerPlayback(
+        {
+          currently_playing_type: 'track',
+          progress_ms: 42_000,
+          context: { uri: 'spotify:album:album-1' },
+          item: { ...AUDIO_TRACK, media_type: undefined, is_local: false },
+        },
+        { userId: 'user-1' },
+      ),
+    ).toMatchObject({
+      contextUri: 'spotify:album:album-1',
+      positionMs: 42_000,
+      track: { uri: 'spotify:track:track-1', type: 'track', media_type: 'audio' },
+    });
+
+    expect(
+      snapshotFromServerPlayback({
+        currently_playing_type: 'episode',
+        progress_ms: 10_000,
+        item: {
+          id: 'ep-vid',
+          uri: 'spotify:episode:ep-vid',
+          type: 'episode',
+          name: 'Video Podcast',
+          show: { media_type: 'video', name: 'Video Show' },
+        },
+      }),
+    ).toBeNull();
+
+    expect(
+      snapshotFromServerPlayback({
+        currently_playing_type: 'episode',
+        progress_ms: 10_000,
+        item: {
+          id: 'ep-mixed',
+          uri: 'spotify:episode:ep-mixed',
+          type: 'episode',
+          name: 'Mixed Podcast',
+          show: { media_type: 'mixed', name: 'Mixed Show' },
+        },
+      }),
+    ).toBeNull();
+
+    expect(
+      snapshotFromServerPlayback({
+        currently_playing_type: 'ad',
+        progress_ms: 5_000,
+        item: { ...AUDIO_TRACK },
+      }),
+    ).toBeNull();
+
+    expect(
+      snapshotFromServerPlayback({
+        currently_playing_type: 'track',
+        progress_ms: 5_000,
+        item: { ...AUDIO_TRACK, is_local: true },
+      }),
+    ).toBeNull();
+  });
+
+  it('builds PUT /me/player/play resume payloads with context+offset+position_ms and handles non-offsettable contexts and end-of-track clamping', () => {
+    expect(isOffsettableContextUri('spotify:playlist:playlist-ok')).toBe(true);
+    expect(isOffsettableContextUri('spotify:album:album-1')).toBe(true);
+    expect(isOffsettableContextUri('spotify:user:alice:playlist:pl1')).toBe(true);
+    expect(isOffsettableContextUri('spotify:artist:artist-1')).toBe(false);
+    expect(isOffsettableContextUri('spotify:user:alice:collection')).toBe(false);
+
+    expect(
+      buildResumePlayPayload({
+        trackUri: 'spotify:track:track-1',
+        contextUri: 'spotify:playlist:playlist-ok',
+        positionMs: 83_000,
+        durationMs: 215_000,
+        track: AUDIO_TRACK,
+      }),
+    ).toEqual({
+      context_uri: 'spotify:playlist:playlist-ok',
+      offset: { uri: 'spotify:track:track-1' },
+      position_ms: 83_000,
+    });
+
+    // Non-offsettable context falls back to uris + position_ms (avoids Spotify 400).
+    expect(
+      buildResumePlayPayload({
+        trackUri: 'spotify:track:track-1',
+        contextUri: 'spotify:artist:artist-1',
+        positionMs: 30_000,
+        durationMs: 215_000,
+        track: AUDIO_TRACK,
+      }),
+    ).toEqual({
+      uris: ['spotify:track:track-1'],
+      position_ms: 30_000,
+    });
+
+    // At or past end of track resets position_ms to 0.
+    expect(
+      buildResumePlayPayload({
+        trackUri: 'spotify:track:track-1',
+        contextUri: 'spotify:album:album-1',
+        positionMs: 215_000,
+        durationMs: 215_000,
+        track: AUDIO_TRACK,
+      }),
+    ).toEqual({
+      context_uri: 'spotify:album:album-1',
+      offset: { uri: 'spotify:track:track-1' },
+      position_ms: 0,
+    });
+
+    // Blocked track returns null.
+    expect(
+      buildResumePlayPayload({
+        trackUri: VIDEO_EP.uri,
+        contextUri: 'spotify:playlist:playlist-ok',
+        positionMs: 10_000,
+        durationMs: 1_200_000,
+        track: VIDEO_EP,
+      }),
+    ).toBeNull();
   });
 });

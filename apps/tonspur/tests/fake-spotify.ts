@@ -50,16 +50,19 @@ export interface FakeSpotifyServer {
   nextRequests: Array<{ deviceId: string | null }>;
   previousRequests: Array<{ deviceId: string | null }>;
   deviceListRequests: number;
+  playbackStateRequests: number;
   searchRequests: SearchRecord[];
   tokenExchanges: TokenExchangeRecord[];
   playlistMutations: PlaylistMutationRecord[];
   refreshCount: number;
   forceNextUnauthorized: boolean;
   forceNextPlaylistForbidden: boolean;
+  forceNextPlayError: { status: number; message: string; reason?: string } | null;
   nextRefreshFailure: FakeRefreshFailure;
   expiredDeviceIds: Set<string>;
   alwaysDeviceNotFound: boolean;
   externalActiveDevice: FakeExternalDevice | null;
+  serverPlaybackState: Record<string, unknown> | null;
   reset(): void;
   close(): Promise<void>;
 }
@@ -267,16 +270,19 @@ export async function startFakeSpotify(): Promise<FakeSpotifyServer> {
     nextRequests: [] as Array<{ deviceId: string | null }>,
     previousRequests: [] as Array<{ deviceId: string | null }>,
     deviceListRequests: 0,
+    playbackStateRequests: 0,
     searchRequests: [] as SearchRecord[],
     tokenExchanges: [] as TokenExchangeRecord[],
     playlistMutations: [] as PlaylistMutationRecord[],
     refreshCount: 0,
     forceNextUnauthorized: false,
     forceNextPlaylistForbidden: false,
+    forceNextPlayError: null as { status: number; message: string; reason?: string } | null,
     nextRefreshFailure: null as FakeRefreshFailure,
     expiredDeviceIds: new Set<string>(),
     alwaysDeviceNotFound: false,
     externalActiveDevice: null as FakeExternalDevice | null,
+    serverPlaybackState: null as Record<string, unknown> | null,
     registeredDevices: new Set<string>(),
   };
 
@@ -923,6 +929,17 @@ export async function startFakeSpotify(): Promise<FakeSpotifyServer> {
         return;
       }
 
+      if (req.method === 'GET' && pathname === '/v1/me/player') {
+        state.playbackStateRequests += 1;
+        if (!state.serverPlaybackState) {
+          res.writeHead(204, { 'Access-Control-Allow-Origin': '*' });
+          res.end();
+          return;
+        }
+        sendJson(res, 200, state.serverPlaybackState);
+        return;
+      }
+
       if (req.method === 'PUT' && pathname === '/v1/me/player') {
         const body = JSON.parse((await readBody(req)) || '{}');
         state.transferRequests.push(body);
@@ -949,6 +966,14 @@ export async function startFakeSpotify(): Promise<FakeSpotifyServer> {
           body,
           token,
         });
+        if (state.forceNextPlayError) {
+          const err = state.forceNextPlayError;
+          state.forceNextPlayError = null;
+          sendJson(res, err.status, {
+            error: { status: err.status, message: err.message, ...(err.reason ? { reason: err.reason } : {}) },
+          });
+          return;
+        }
         if (state.alwaysDeviceNotFound || (deviceId && state.expiredDeviceIds.has(deviceId))) {
           sendJson(res, 404, {
             error: { status: 404, message: 'Device not found', reason: 'NO_ACTIVE_DEVICE' },
@@ -1034,6 +1059,9 @@ export async function startFakeSpotify(): Promise<FakeSpotifyServer> {
     get deviceListRequests() {
       return state.deviceListRequests;
     },
+    get playbackStateRequests() {
+      return state.playbackStateRequests;
+    },
     get searchRequests() {
       return state.searchRequests;
     },
@@ -1058,6 +1086,12 @@ export async function startFakeSpotify(): Promise<FakeSpotifyServer> {
     set forceNextPlaylistForbidden(v: boolean) {
       state.forceNextPlaylistForbidden = v;
     },
+    get forceNextPlayError() {
+      return state.forceNextPlayError;
+    },
+    set forceNextPlayError(v: { status: number; message: string; reason?: string } | null) {
+      state.forceNextPlayError = v;
+    },
     get nextRefreshFailure() {
       return state.nextRefreshFailure;
     },
@@ -1079,6 +1113,12 @@ export async function startFakeSpotify(): Promise<FakeSpotifyServer> {
     set externalActiveDevice(v: FakeExternalDevice | null) {
       state.externalActiveDevice = v;
     },
+    get serverPlaybackState() {
+      return state.serverPlaybackState;
+    },
+    set serverPlaybackState(v: Record<string, unknown> | null) {
+      state.serverPlaybackState = v;
+    },
     reset() {
       pendingCodes.clear();
       validAccessTokens.clear();
@@ -1088,16 +1128,19 @@ export async function startFakeSpotify(): Promise<FakeSpotifyServer> {
       state.nextRequests = [];
       state.previousRequests = [];
       state.deviceListRequests = 0;
+      state.playbackStateRequests = 0;
       state.searchRequests = [];
       state.tokenExchanges = [];
       state.playlistMutations = [];
       state.refreshCount = 0;
       state.forceNextUnauthorized = false;
       state.forceNextPlaylistForbidden = false;
+      state.forceNextPlayError = null;
       state.nextRefreshFailure = null;
       state.expiredDeviceIds.clear();
       state.alwaysDeviceNotFound = false;
       state.externalActiveDevice = null;
+      state.serverPlaybackState = null;
       state.registeredDevices.clear();
       initPlaylistsStore();
     },
