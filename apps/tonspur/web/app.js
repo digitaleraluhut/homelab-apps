@@ -1,7 +1,7 @@
 // Tonspur browser application entrypoint.
 // Plain ES modules, no bundler, no third-party runtime dependencies.
 
-import { filterPlaylistItems } from './filter.js';
+import { checkPlaybackTrack, filterPlaylistItems } from './filter.js';
 import {
   AuthError,
   clearSession,
@@ -10,7 +10,9 @@ import {
   startLogin,
 } from './pkce.js';
 import {
+  AUTOPLAY_RETRY_HINT,
   computePlaybackPosition,
+  createDeviceRecoveryCoordinator,
   createPlayerController,
   resolveNextAdvanceAction,
   syncContextQueue,
@@ -20,13 +22,17 @@ import {
   SpotifyApiError,
   getAlbum,
   getAlbumTracks,
+  getDevices,
   getMe,
   getPlaylist,
   getPlaylistItems,
   getSavedAlbums,
   getSavedTracks,
   getUserPlaylists,
+  isAutoplayBlockedError,
   searchCatalog,
+  skipToNext,
+  skipToPrevious,
   startPlayback,
   transferPlayback,
 } from './spotify.js';
@@ -86,8 +92,12 @@ const els = {
 
 let config = null;
 let playerCtrl = null;
+let recovery = null;
 let activeContextQueue = null;
-let lastTransferredDeviceId = null;
+let lastPlayRequest = null;
+let lastKnownPlayback = null;
+let autoplayBlocked = false;
+let pendingRecoveryPlay = null;
 let currentUser = null;
 let currentDetailPlaylistId = null;
 let activeTab = 'search';
@@ -190,9 +200,12 @@ function commitSeek(targetPositionMs) {
     playbackClock.basePositionMs = clampedPos;
     playbackClock.baseTimestampMs = Date.now();
   }
+  if (lastKnownPlayback) {
+    lastKnownPlayback.positionMs = clampedPos;
+  }
   renderProgress(clampedPos, safeDuration);
   syncProgressTimer();
-  playerCtrl?.seek(clampedPos);
+  Promise.resolve(playerCtrl?.seek(clampedPos)).catch(() => {});
 }
 
 function bindSeekSlider(slider) {
@@ -379,14 +392,117 @@ const playlistMgr = createPlaylistManager({
   },
 });
 
+function clearAutoplayNotice() {
+  els.notices.querySelector('[data-testid="autoplay-blocked-notice"]')?.remove();
+}
+
+function showAutoplayRetryNotice() {
+  autoplayBlocked = true;
+  showNotice(AUTOPLAY_RETRY_HINT, 'warn', 'autoplay-blocked-notice');
+}
+
+function buildRestorePayload(kind = 'current') {
+  const queue = activeContextQueue;
+  const known = lastKnownPlayback;
+
+  if (kind === 'next') {
+    if (queue && Array.isArray(queue.uris) && queue.uris.length > 0) {
+      let idx = queue.index;
+      if (known?.trackUri && queue.uris[idx] !== known.trackUri) {
+        const found = queue.uris.indexOf(known.trackUri);
+        if (found !== -1) idx = found;
+      }
+      const nextIdx = idx + 1;
+      if (nextIdx < queue.uris.length) {
+        return {
+          payload: { context_uri: queue.contextUri, offset: { uri: queue.uris[nextIdx] } },
+          nextIndex: nextIdx,
+        };
+      }
+      if (!queue.hasMore) {
+        return { done: true };
+      }
+    }
+    const nextCandidate = known?.nextTracks?.[0] || null;
+    if (nextCandidate?.uri && !checkPlaybackTrack(nextCandidate).blocked) {
+      return {
+        payload: known.contextUri
+          ? { context_uri: known.contextUri, offset: { uri: nextCandidate.uri } }
+          : { uris: [nextCandidate.uri] },
+      };
+    }
+    return null;
+  }
+
+  if (kind === 'prev') {
+    if (queue && Array.isArray(queue.uris) && queue.uris.length > 0) {
+      let idx = queue.index;
+      if (known?.trackUri && queue.uris[idx] !== known.trackUri) {
+        const found = queue.uris.indexOf(known.trackUri);
+        if (found !== -1) idx = found;
+      }
+      const prevIdx = Math.max(0, idx - 1);
+      return {
+        payload: {
+          context_uri: queue.contextUri,
+          offset: { uri: queue.uris[prevIdx] },
+          position_ms: 0,
+        },
+        nextIndex: prevIdx,
+      };
+    }
+    const prevCandidate =
+      Array.isArray(known?.previousTracks) && known.previousTracks.length > 0
+        ? known.previousTracks[known.previousTracks.length - 1]
+        : null;
+    if (prevCandidate?.uri && !checkPlaybackTrack(prevCandidate).blocked) {
+      return {
+        payload: known.contextUri
+          ? { context_uri: known.contextUri, offset: { uri: prevCandidate.uri } }
+          : { uris: [prevCandidate.uri] },
+      };
+    }
+    if (known?.trackUri) {
+      return {
+        payload: known.contextUri
+          ? { context_uri: known.contextUri, offset: { uri: known.trackUri }, position_ms: 0 }
+          : { uris: [known.trackUri], position_ms: 0 },
+      };
+    }
+    return null;
+  }
+
+  if (known?.trackUri) {
+    const pos = Math.max(
+      0,
+      Math.round(playbackClock.hasTrack ? computePlaybackPosition(playbackClock) : known.positionMs || 0),
+    );
+    return {
+      payload: known.contextUri
+        ? { context_uri: known.contextUri, offset: { uri: known.trackUri }, position_ms: pos }
+        : { uris: [known.trackUri], position_ms: pos },
+    };
+  }
+
+  if (lastPlayRequest?.payload) {
+    return { payload: lastPlayRequest.payload };
+  }
+
+  return null;
+}
+
 async function playPayload(payload, queue = null) {
   // Unlock audio element synchronously inside the user gesture (required on iOS Safari).
   playerCtrl?.activateElement();
-  const deviceId = playerCtrl?.getDeviceId();
-  if (!deviceId) {
+  autoplayBlocked = false;
+  pendingRecoveryPlay = null;
+  clearAutoplayNotice();
+
+  if (!playerCtrl || !recovery) {
     showNotice('Player is still connecting to Spotify. Please wait a moment and try again.', 'warn');
     return;
   }
+
   if (queue) {
     activeContextQueue = queue;
   } else if (payload?.context_uri) {
@@ -399,12 +515,178 @@ async function playPayload(payload, queue = null) {
   } else {
     activeContextQueue = null;
   }
-  playerCtrl?.notePlaybackRequest();
+  lastPlayRequest = { payload, queue: activeContextQueue };
+  playerCtrl.notePlaybackRequest();
+
   try {
-    await startPlayback(config, deviceId, payload);
+    await recovery.executeWithDeviceRecovery(
+      async (deviceId, { isRetry }) => {
+        if (isRetry && !playerCtrl.isActivated()) {
+          pendingRecoveryPlay = { payload, at: Date.now() };
+        }
+        await startPlayback(config, deviceId, payload);
+      },
+      { activate: true },
+    );
   } catch (err) {
+    pendingRecoveryPlay = null;
+    if (isAutoplayBlockedError(err)) {
+      showAutoplayRetryNotice();
+      return;
+    }
     handleError(err);
   }
+}
+
+async function restoreAndRunTransport(kind, { wasAutoplayBlocked = false, forceReconnect = false } = {}) {
+  if (!playerCtrl || !recovery) return;
+  try {
+    if (forceReconnect) {
+      await recovery.recoverDevice(playerCtrl.getDeviceId(), {
+        activate: true,
+        transfer: true,
+        reason: 'recovery',
+      });
+    } else {
+      await recovery.ensureDevice({ activate: true, transfer: false });
+    }
+    const sdkState = await playerCtrl.getCurrentState();
+    if (sdkState?.track_window?.current_track && !sdkState.blocked) {
+      if (kind === 'togglePlay') {
+        if (wasAutoplayBlocked && sdkState.paused) {
+          await playerCtrl.resume();
+        } else {
+          await playerCtrl.togglePlay();
+        }
+        return;
+      }
+      if (kind === 'next') {
+        await playerCtrl.nextTrack();
+        return;
+      }
+      if (kind === 'prev') {
+        await playerCtrl.previousTrack();
+        return;
+      }
+    }
+
+    const restored = buildRestorePayload(kind === 'togglePlay' ? 'current' : kind);
+    if (restored?.done) return;
+    if (restored?.payload) {
+      if (typeof restored.nextIndex === 'number' && activeContextQueue) {
+        activeContextQueue = { ...activeContextQueue, index: restored.nextIndex };
+      }
+      playerCtrl.notePlaybackRequest();
+      await recovery.executeWithDeviceRecovery(
+        async (deviceId, { isRetry }) => {
+          if (isRetry && !playerCtrl.isActivated()) {
+            pendingRecoveryPlay = { payload: restored.payload, at: Date.now() };
+          }
+          await startPlayback(config, deviceId, restored.payload);
+        },
+        { activate: true },
+      );
+      return;
+    }
+
+    playerCtrl.notePlaybackRequest();
+    if (kind === 'next') {
+      await recovery.executeWithDeviceRecovery((deviceId) => skipToNext(config, deviceId), {
+        activate: true,
+      });
+    } else if (kind === 'prev') {
+      await recovery.executeWithDeviceRecovery((deviceId) => skipToPrevious(config, deviceId), {
+        activate: true,
+      });
+    } else {
+      await recovery.executeWithDeviceRecovery(
+        (deviceId) => transferPlayback(config, deviceId, { play: true }),
+        { activate: true, requireTransferOnRecovery: false },
+      );
+    }
+  } catch (err) {
+    pendingRecoveryPlay = null;
+    if (isAutoplayBlockedError(err)) {
+      showAutoplayRetryNotice();
+      return;
+    }
+    handleError(err);
+  }
+}
+
+function runSyncTransportCall(callFn, kind, opts = {}) {
+  let result;
+  try {
+    result = callFn();
+  } catch (err) {
+    if (isAutoplayBlockedError(err)) {
+      showAutoplayRetryNotice();
+      return;
+    }
+    restoreAndRunTransport(kind, { ...opts, forceReconnect: true });
+    return;
+  }
+  Promise.resolve(result).catch((err) => {
+    if (isAutoplayBlockedError(err)) {
+      showAutoplayRetryNotice();
+      return;
+    }
+    restoreAndRunTransport(kind, { ...opts, forceReconnect: true });
+  });
+}
+
+function handleTogglePlay() {
+  const wasAutoplayBlocked = autoplayBlocked;
+  autoplayBlocked = false;
+  pendingRecoveryPlay = null;
+  clearAutoplayNotice();
+
+  if (!playerCtrl || !recovery) return;
+
+  if (playerCtrl.hasLiveState() && !playerCtrl.isReconnecting()) {
+    const callFn =
+      wasAutoplayBlocked && playerCtrl.getLastState()?.paused
+        ? () => playerCtrl.resume()
+        : () => playerCtrl.togglePlay();
+    runSyncTransportCall(callFn, 'togglePlay', { wasAutoplayBlocked });
+    return;
+  }
+
+  // Synchronously unlock the current (possibly newly rebuilt) SDK player inside the tap gesture.
+  playerCtrl.activateElement();
+  restoreAndRunTransport('togglePlay', { wasAutoplayBlocked });
+}
+
+function handleNextTrack() {
+  autoplayBlocked = false;
+  pendingRecoveryPlay = null;
+  clearAutoplayNotice();
+
+  if (!playerCtrl || !recovery) return;
+
+  if (playerCtrl.hasLiveState() && !playerCtrl.isReconnecting()) {
+    runSyncTransportCall(() => playerCtrl.nextTrack(), 'next');
+    return;
+  }
+
+  playerCtrl.activateElement();
+  restoreAndRunTransport('next');
+}
+
+function handlePreviousTrack() {
+  autoplayBlocked = false;
+  pendingRecoveryPlay = null;
+  clearAutoplayNotice();
+
+  if (!playerCtrl || !recovery) return;
+
+  if (playerCtrl.hasLiveState() && !playerCtrl.isReconnecting()) {
+    runSyncTransportCall(() => playerCtrl.previousTrack(), 'prev');
+    return;
+  }
+
+  playerCtrl.activateElement();
+  restoreAndRunTransport('prev');
 }
 
 async function advanceAfterTrackEnd({ finishedTrack, state }) {
@@ -418,15 +700,34 @@ async function advanceAfterTrackEnd({ finishedTrack, state }) {
       await playerCtrl?.nextTrack();
       return;
     } catch {
-      if (!action.payload) return;
+      // Fall through to payload or Web API recovery below.
     }
   }
-  if (action.payload) {
-    const deviceId = playerCtrl?.getDeviceId();
-    if (!deviceId) return;
+  if (action.payload && recovery) {
     try {
-      await startPlayback(config, deviceId, action.payload);
+      await recovery.executeWithDeviceRecovery(
+        (deviceId) => startPlayback(config, deviceId, action.payload),
+        { activate: false },
+      );
     } catch (err) {
+      if (isAutoplayBlockedError(err)) {
+        showAutoplayRetryNotice();
+        return;
+      }
+      handleError(err);
+    }
+    return;
+  }
+  if (action.type === 'sdk-next' && recovery) {
+    try {
+      await recovery.executeWithDeviceRecovery((deviceId) => skipToNext(config, deviceId), {
+        activate: false,
+      });
+    } catch (err) {
+      if (isAutoplayBlockedError(err)) {
+        showAutoplayRetryNotice();
+        return;
+      }
       handleError(err);
     }
   }
@@ -1047,7 +1348,14 @@ function showSignedOut() {
   currentUser = null;
   currentDetailPlaylistId = null;
   activeContextQueue = null;
-  lastTransferredDeviceId = null;
+  lastPlayRequest = null;
+  lastKnownPlayback = null;
+  autoplayBlocked = false;
+  pendingRecoveryPlay = null;
+  if (recovery) {
+    recovery.dispose();
+    recovery = null;
+  }
   if (playerCtrl) {
     playerCtrl.disconnect();
     playerCtrl = null;
@@ -1085,28 +1393,66 @@ async function enterSignedInApp() {
     return;
   }
 
+  if (recovery) {
+    recovery.dispose();
+    recovery = null;
+  }
+  if (playerCtrl) {
+    playerCtrl.disconnect();
+    playerCtrl = null;
+  }
+
   playerCtrl = createPlayerController(config, {
-    onReady: (deviceId) => {
+    onReady: (deviceId, meta = {}) => {
       setDeviceStatus('Player ready', false);
-      if (lastTransferredDeviceId !== deviceId) {
-        lastTransferredDeviceId = deviceId;
-        transferPlayback(config, deviceId).catch(() => {
-          if (lastTransferredDeviceId === deviceId) lastTransferredDeviceId = null;
-        });
+      if (meta.reason === 'init') {
+        recovery?.ensureTransferred(deviceId, { play: false, allowReconnect: true }).catch(() => {});
       }
     },
     onNotReady: () => {
-      lastTransferredDeviceId = null;
+      recovery?.markNotReady();
       playbackClock.paused = true;
       stopProgressTimer();
       setDeviceStatus('Player offline', true);
     },
     onStateChange: (state) => {
       if (state && !state.paused && !state.blocked) {
-        els.notices.querySelector('[data-testid="autoplay-blocked-notice"]')?.remove();
+        autoplayBlocked = false;
+        pendingRecoveryPlay = null;
+        clearAutoplayNotice();
       }
       if (state && !state.blocked) {
         activeContextQueue = syncContextQueue(activeContextQueue, state);
+        const track = state.track_window?.current_track;
+        if (track?.uri) {
+          lastKnownPlayback = {
+            trackUri: track.uri,
+            contextUri: state.context?.uri || activeContextQueue?.contextUri || null,
+            positionMs: Number(state.position || 0),
+            durationMs: Number(state.duration || track.duration_ms || 0),
+            nextTracks: Array.isArray(state.track_window?.next_tracks)
+              ? state.track_window.next_tracks
+              : [],
+            previousTracks: Array.isArray(state.track_window?.previous_tracks)
+              ? state.track_window.previous_tracks
+              : [],
+          };
+        }
+        if (
+          pendingRecoveryPlay &&
+          state.paused &&
+          !state.loading &&
+          Number(state.position || 0) === 0 &&
+          !playerCtrl?.isActivated()
+        ) {
+          pendingRecoveryPlay = null;
+          showAutoplayRetryNotice();
+        }
+      } else if (state?.blocked) {
+        autoplayBlocked = false;
+        pendingRecoveryPlay = null;
+        lastKnownPlayback = null;
+        lastPlayRequest = null;
       }
       updateNowPlaying(state);
     },
@@ -1114,19 +1460,27 @@ async function enterSignedInApp() {
       advanceAfterTrackEnd(info);
     },
     onAutoplayFailed: () => {
-      showNotice(
-        'Autoplay was blocked by your browser. Tap Play to continue.',
-        'warn',
-        'autoplay-blocked-notice',
-      );
+      pendingRecoveryPlay = null;
+      showAutoplayRetryNotice();
     },
     onBlocked: (reason) => {
+      autoplayBlocked = false;
+      pendingRecoveryPlay = null;
+      lastKnownPlayback = null;
+      lastPlayRequest = null;
       showNotice(reason, 'error', 'video-blocked-notice');
     },
     onError: (message) => {
       setDeviceStatus(message, true);
       showNotice(message, 'error', 'player-error');
     },
+  });
+
+  recovery = createDeviceRecoveryCoordinator({
+    playerCtrl,
+    getDevices: () => getDevices(config),
+    transferPlayback: (deviceId, opts) => transferPlayback(config, deviceId, opts),
+    onStatusChange: setDeviceStatus,
   });
 
   try {
@@ -1236,19 +1590,24 @@ function bindEvents() {
     { passive: true },
   );
 
-  els.playPauseBtn.addEventListener('click', () => playerCtrl?.togglePlay());
-  els.prevBtn.addEventListener('click', () => playerCtrl?.previousTrack());
-  els.nextBtn.addEventListener('click', () => playerCtrl?.nextTrack());
+  els.playPauseBtn.addEventListener('click', handleTogglePlay);
+  els.prevBtn.addEventListener('click', handlePreviousTrack);
+  els.nextBtn.addEventListener('click', handleNextTrack);
   bindSeekSlider(els.seekSlider);
 
-  els.npPlayPauseBtn.addEventListener('click', () => playerCtrl?.togglePlay());
-  els.npPrevBtn.addEventListener('click', () => playerCtrl?.previousTrack());
-  els.npNextBtn.addEventListener('click', () => playerCtrl?.nextTrack());
+  els.npPlayPauseBtn.addEventListener('click', handleTogglePlay);
+  els.npPrevBtn.addEventListener('click', handlePreviousTrack);
+  els.npNextBtn.addEventListener('click', handleNextTrack);
   bindSeekSlider(els.npSeekSlider);
 
-  document.addEventListener('visibilitychange', () => {
-    if (!document.hidden) tickProgress();
-  });
+  const handleResume = () => {
+    if (!document.hidden) {
+      tickProgress();
+      recovery?.checkConnectionOnResume();
+    }
+  };
+  document.addEventListener('visibilitychange', handleResume);
+  window.addEventListener('pageshow', handleResume);
 }
 
 async function boot() {
