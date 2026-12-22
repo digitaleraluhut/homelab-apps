@@ -1,7 +1,7 @@
 // Spotify Web Playback SDK controller with runtime video kill-switch.
 // Reference: https://developer.spotify.com/documentation/web-playback-sdk/reference
 
-import { checkPlaybackTrack } from './filter.js';
+import { checkPlaybackTrack, isPlayableAudioEpisode } from './filter.js';
 import { getValidAccessToken } from './pkce.js';
 import { isDeviceNotFoundError } from './spotify.js';
 
@@ -51,8 +51,271 @@ const DEFAULT_AUTO_ADVANCE_DELAY_MS = 350;
 const TRACK_END_WINDOW_MS = 3000;
 const DEFAULT_READY_TIMEOUT_MS = 10_000;
 const DEFAULT_STATE_CHECK_TIMEOUT_MS = 1_500;
+const MAX_PERSISTED_QUEUE_URIS = 200;
 
+export const LAST_PLAYBACK_STORAGE_KEY = 'tonspur_last_playback';
 export const AUTOPLAY_RETRY_HINT = 'Wiedergabe wurde vom Browser blockiert. Nochmal auf Play tippen.';
+
+function getDefaultLocalStorage() {
+  try {
+    return globalThis.localStorage || null;
+  } catch {
+    return null;
+  }
+}
+
+export function isOffsettableContextUri(uri) {
+  if (typeof uri !== 'string') return false;
+  return (
+    /^spotify:(album|playlist|show):[^:]+$/.test(uri) ||
+    /^spotify:user:[^:]+:playlist:[^:]+$/.test(uri)
+  );
+}
+
+function isPlayableItemUri(uri) {
+  return typeof uri === 'string' && /^spotify:(track|episode):[^:]+$/.test(uri);
+}
+
+export function sanitizePlaybackTrack(track, { fromWebApi = false } = {}) {
+  if (!track || typeof track !== 'object') return null;
+  if (!isPlayableItemUri(track.uri)) return null;
+  if (track.is_local) return null;
+  if (checkPlaybackTrack(track).blocked) return null;
+
+  if (track.type === 'episode') {
+    if (fromWebApi) {
+      if (!isPlayableAudioEpisode(track)) return null;
+    } else if (track.media_type !== 'audio') {
+      // Fail-closed: persisted or SDK episodes must explicitly be audio-only.
+      return null;
+    }
+  } else if (track.type !== 'track') {
+    return null;
+  }
+
+  const rawImages = Array.isArray(track.album?.images)
+    ? track.album.images
+    : Array.isArray(track.images)
+      ? track.images
+      : Array.isArray(track.show?.images)
+        ? track.show.images
+        : [];
+  const images = rawImages
+    .filter((img) => img && typeof img.url === 'string' && img.url)
+    .slice(0, 6)
+    .map((img) => ({
+      url: img.url,
+      width: Math.max(0, Number(img.width) || 0),
+      height: Math.max(0, Number(img.height) || 0),
+    }));
+
+  const artists = Array.isArray(track.artists)
+    ? track.artists
+        .filter((a) => a && typeof a.name === 'string' && a.name)
+        .map((a) => ({ name: a.name }))
+    : [];
+
+  const albumName =
+    typeof track.album?.name === 'string'
+      ? track.album.name
+      : typeof track.show?.name === 'string'
+        ? track.show.name
+        : '';
+  const albumUri = typeof track.album?.uri === 'string' ? track.album.uri : '';
+
+  return {
+    id: typeof track.id === 'string' && track.id ? track.id : null,
+    uri: track.uri,
+    type: track.type,
+    media_type: 'audio',
+    name: typeof track.name === 'string' && track.name ? track.name : 'Unknown',
+    duration_ms: Math.max(0, Math.round(Number(track.duration_ms) || 0)),
+    artists,
+    album:
+      albumName || albumUri || images.length > 0
+        ? { name: albumName, uri: albumUri, images }
+        : null,
+  };
+}
+
+export function createPlaybackSnapshot({
+  track,
+  contextUri = null,
+  positionMs = 0,
+  durationMs = 0,
+  queue = null,
+  userId = null,
+  savedAt = Date.now(),
+  fromWebApi = false,
+} = {}) {
+  const cleanTrack = sanitizePlaybackTrack(track, { fromWebApi });
+  if (!cleanTrack) return null;
+
+  const safeDuration = Math.max(0, Math.round(Number(durationMs || cleanTrack.duration_ms) || 0));
+  const rawPos = Number(positionMs);
+  const safePos = Number.isFinite(rawPos)
+    ? Math.max(0, safeDuration > 0 ? Math.min(Math.round(rawPos), safeDuration) : Math.round(rawPos))
+    : 0;
+  const cleanContextUri = typeof contextUri === 'string' && contextUri ? contextUri : null;
+
+  let cleanQueue = null;
+  if (
+    queue &&
+    cleanContextUri &&
+    queue.contextUri === cleanContextUri &&
+    Array.isArray(queue.uris) &&
+    queue.uris.length > 0
+  ) {
+    const validUris = queue.uris.filter((u) => isPlayableItemUri(u));
+    if (validUris.length > 0) {
+      let uris = validUris;
+      let index = validUris.indexOf(cleanTrack.uri);
+      if (index === -1) {
+        index = Math.max(0, Math.min(Number(queue.index) || 0, validUris.length - 1));
+      }
+      if (uris.length > MAX_PERSISTED_QUEUE_URIS) {
+        const half = Math.floor(MAX_PERSISTED_QUEUE_URIS / 2);
+        const start = Math.max(0, Math.min(index - half, uris.length - MAX_PERSISTED_QUEUE_URIS));
+        uris = uris.slice(start, start + MAX_PERSISTED_QUEUE_URIS);
+        index = Math.max(0, index - start);
+      }
+      cleanQueue = {
+        contextUri: cleanContextUri,
+        uris,
+        index,
+        hasMore: Boolean(queue.hasMore || validUris.length > uris.length),
+      };
+    }
+  }
+
+  return {
+    version: 1,
+    userId: typeof userId === 'string' && userId ? userId : null,
+    savedAt: Number.isFinite(Number(savedAt)) ? Number(savedAt) : Date.now(),
+    track: cleanTrack,
+    contextUri: cleanContextUri,
+    positionMs: safePos,
+    durationMs: safeDuration,
+    queue: cleanQueue,
+  };
+}
+
+export function saveLastPlayback(snapshot, storage = getDefaultLocalStorage()) {
+  if (!snapshot || !storage) return false;
+  try {
+    storage.setItem(LAST_PLAYBACK_STORAGE_KEY, JSON.stringify(snapshot));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function clearLastPlayback(storage = getDefaultLocalStorage()) {
+  try {
+    storage?.removeItem(LAST_PLAYBACK_STORAGE_KEY);
+  } catch {
+    // ignore storage errors
+  }
+  try {
+    globalThis.sessionStorage?.removeItem(LAST_PLAYBACK_STORAGE_KEY);
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export function loadLastPlayback({ userId = null, storage = getDefaultLocalStorage() } = {}) {
+  if (!storage) return null;
+  let raw;
+  try {
+    raw = storage.getItem(LAST_PLAYBACK_STORAGE_KEY);
+  } catch {
+    return null;
+  }
+  if (!raw) return null;
+
+  let parsed;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    clearLastPlayback(storage);
+    return null;
+  }
+  if (!parsed || typeof parsed !== 'object') {
+    clearLastPlayback(storage);
+    return null;
+  }
+  if (userId && parsed.userId && parsed.userId !== userId) {
+    return null;
+  }
+
+  const snapshot = createPlaybackSnapshot({
+    track: parsed.track,
+    contextUri: parsed.contextUri,
+    positionMs: parsed.positionMs,
+    durationMs: parsed.durationMs,
+    queue: parsed.queue,
+    userId: parsed.userId || userId,
+    savedAt: parsed.savedAt,
+  });
+  if (!snapshot) {
+    clearLastPlayback(storage);
+    return null;
+  }
+  return snapshot;
+}
+
+export function snapshotFromServerPlayback(apiState, { userId = null } = {}) {
+  if (!apiState || typeof apiState !== 'object' || !apiState.item) return null;
+  if (apiState.currently_playing_type && apiState.currently_playing_type !== 'track' && apiState.currently_playing_type !== 'episode') {
+    return null;
+  }
+  return createPlaybackSnapshot({
+    track: apiState.item,
+    contextUri: apiState.context?.uri || null,
+    positionMs: Number(apiState.progress_ms || 0),
+    durationMs: Number(apiState.item.duration_ms || 0),
+    userId,
+    fromWebApi: true,
+  });
+}
+
+export function snapshotToPausedPlayerState(snapshot) {
+  if (!snapshot?.track) return null;
+  return {
+    paused: true,
+    position: snapshot.positionMs || 0,
+    duration: snapshot.durationMs || snapshot.track.duration_ms || 0,
+    context: snapshot.contextUri ? { uri: snapshot.contextUri } : null,
+    track_window: {
+      current_track: snapshot.track,
+      next_tracks: [],
+      previous_tracks: [],
+    },
+  };
+}
+
+export function buildResumePlayPayload({ trackUri, contextUri = null, positionMs = 0, durationMs = 0, track = null } = {}) {
+  if (!isPlayableItemUri(trackUri)) return null;
+  if (track && checkPlaybackTrack(track).blocked) return null;
+
+  const safeDuration = Math.max(0, Math.round(Number(durationMs) || 0));
+  let safePos = Math.max(0, Math.round(Number(positionMs) || 0));
+  if (safeDuration > 0 && safePos >= safeDuration) {
+    safePos = 0;
+  }
+
+  if (isOffsettableContextUri(contextUri)) {
+    return {
+      context_uri: contextUri,
+      offset: { uri: trackUri },
+      position_ms: safePos,
+    };
+  }
+  return {
+    uris: [trackUri],
+    position_ms: safePos,
+  };
+}
 
 export function computePlaybackPosition(clock, nowMs = Date.now()) {
   if (!clock || !clock.hasTrack) return 0;
@@ -592,7 +855,7 @@ export function createPlayerController(config, callbacks = {}) {
     },
     getCurrentState,
     hasLiveState() {
-      return Boolean(player && lastState && !lastState.blocked);
+      return Boolean(player && lastState && !lastState.blocked && lastState.track_window?.current_track?.uri);
     },
     isActivelyPlaying() {
       return Boolean(player && lastState && !lastState.paused && !lastState.blocked);

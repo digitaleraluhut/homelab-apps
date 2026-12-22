@@ -138,6 +138,10 @@ export function getDevices(config) {
   return apiRequest(config, '/me/player/devices');
 }
 
+export function getPlaybackState(config) {
+  return apiRequest(config, '/me/player');
+}
+
 export function transferPlayback(config, deviceId, { play = false } = {}) {
   return apiRequest(config, '/me/player', {
     method: 'PUT',

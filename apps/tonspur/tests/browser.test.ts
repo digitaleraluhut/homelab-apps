@@ -2064,4 +2064,399 @@ describe('tonspur browser contract tests', () => {
       await context.close();
     }
   });
+
+  it('restores last played track after app restart with Fake-SDK having no loaded track, plays from mini-player and fullscreen in context at last position without autoplay, auto-advances, and clears on sign out', async (ctx) => {
+    if (!browser) {
+      ctx.skip();
+      return;
+    }
+
+    const context = await browser.newContext();
+    const page = await context.newPage();
+    try {
+      await signIn(page);
+
+      // 1. Open "My Evening Queue" playlist and play Track 1, then emit active SDK playback at 1:15.
+      await page.click('#tab-library');
+      await page.click('.subtab[data-lib="playlists"]');
+      const plCard = page.locator('#library-results .card', { hasText: 'My Evening Queue' });
+      await plCard.waitFor();
+      await plCard.getByRole('button', { name: 'Open' }).click();
+      await page.waitForSelector('#detail-content .list-row');
+      const firstRow = page.locator('#detail-content .list-row', { hasText: 'Midnight Signal' });
+      await firstRow.getByRole('button', { name: 'Play', exact: true }).click();
+      await waitForCondition(() => fake.playRequests.length >= 1);
+
+      await page.evaluate((baseUrl) => {
+        (window as any).__fakeSpotifyPlayer.emit('player_state_changed', {
+          paused: false,
+          position: 75_000,
+          duration: 215_000,
+          context: { uri: 'spotify:playlist:playlist-ok' },
+          track_window: {
+            current_track: {
+              id: 'track-1',
+              uri: 'spotify:track:track-1',
+              type: 'track',
+              media_type: 'audio',
+              name: 'Midnight Signal',
+              duration_ms: 215_000,
+              artists: [{ name: 'The Oscillators' }],
+              album: {
+                name: 'Test Patterns',
+                uri: 'spotify:album:album-1',
+                images: [{ url: `${baseUrl}/art/album-1-640.svg`, width: 640, height: 640 }],
+              },
+            },
+            next_tracks: [],
+            previous_tracks: [],
+          },
+        });
+      }, fake.baseUrl);
+      expect(await page.textContent('#now-title')).toBe('Midnight Signal');
+
+      // Pause/seek to 1:23 (83_000ms) so exact position is persisted before restart.
+      await page.evaluate(() => {
+        const slider = document.querySelector('#seek-slider') as HTMLInputElement;
+        slider.value = '83000';
+        slider.dispatchEvent(new Event('input', { bubbles: true }));
+        slider.dispatchEvent(new Event('change', { bubbles: true }));
+      });
+      expect(await page.textContent('#time-pos')).toBe('1:23');
+
+      // 2. Restart the app (full page reload -> new Fake-SDK player with NO loaded track!).
+      const playCountBeforeReload = fake.playRequests.length;
+      const transferCountBeforeReload = fake.transferRequests.length;
+      await page.reload();
+      await page.waitForSelector('#app-view:not([hidden])');
+      await page.waitForFunction(
+        () => document.querySelector('#device-status')?.textContent?.includes('Player ready'),
+      );
+      await waitForCondition(() => fake.transferRequests.length >= transferCountBeforeReload + 1);
+
+      // Must NOT auto-play on startup, and Fake-SDK has no loaded track (_state === null).
+      await page.waitForTimeout(150);
+      expect(fake.playRequests).toHaveLength(playCountBeforeReload);
+      expect(fake.transferRequests.at(-1)).toMatchObject({ device_ids: ['fake-device-1'], play: false });
+      expect(await page.evaluate(() => (window as any).__fakeSpotifyPlayer.getCurrentState())).toBeNull();
+
+      // Even if the SDK emits player_state_changed(null) on cold boot, restored track stays visible.
+      await page.evaluate(() => {
+        (window as any).__fakeSpotifyPlayer.emit('player_state_changed', null);
+      });
+
+      // Last played track is displayed (paused) in both mini-player and fullscreen Now Playing.
+      expect(await page.textContent('#now-title')).toBe('Midnight Signal');
+      expect(await page.textContent('#now-subtitle')).toBe('The Oscillators');
+      expect(await page.textContent('#now-album')).toBe('Test Patterns');
+      expect(await page.textContent('#time-pos')).toBe('1:23');
+      expect(await page.textContent('#time-dur')).toBe('3:35');
+      expect(await page.getAttribute('#play-pause-btn', 'aria-label')).toBe('Play');
+      expect(await page.textContent('#np-title')).toBe('Midnight Signal');
+      expect(await page.textContent('#np-time-pos')).toBe('1:23');
+      expect(await page.getAttribute('#np-play-pause-btn', 'aria-label')).toBe('Play');
+
+      // 3. Tap Play in mini-player -> synchronously activates SDK and calls PUT /me/player/play on own device_id!
+      //    Note: pagehide persists the live clock position right as the page unloads (>= 83_000ms).
+      await page.click('#play-pause-btn');
+      await waitForCondition(() => fake.playRequests.length >= playCountBeforeReload + 1);
+      const miniResumeReq = fake.playRequests.at(-1)!;
+      expect(miniResumeReq).toMatchObject({
+        deviceId: 'fake-device-1',
+        body: {
+          context_uri: 'spotify:playlist:playlist-ok',
+          offset: { uri: 'spotify:track:track-1' },
+        },
+      });
+      const resumedPos = Number(miniResumeReq.body.position_ms);
+      expect(resumedPos).toBeGreaterThanOrEqual(83_000);
+      expect(resumedPos).toBeLessThan(85_000);
+      const sdkAfterMiniPlay = await page.evaluate(() => ({
+        activated: (window as any).__fakeSpotifyPlayer.activated,
+        activates: (window as any).__fakeSpotifySdkLog.activates,
+      }));
+      expect(sdkAfterMiniPlay.activated).toBe(true);
+      expect(sdkAfterMiniPlay.activates).toBeGreaterThanOrEqual(1);
+
+      // 4. Restart again and tap Play from fullscreen Now Playing (#np-play-pause-btn).
+      const playCountBeforeReload2 = fake.playRequests.length;
+      await page.reload();
+      await page.waitForSelector('#app-view:not([hidden])');
+      await page.waitForFunction(
+        () => document.querySelector('#device-status')?.textContent?.includes('Player ready'),
+      );
+      expect(fake.playRequests).toHaveLength(playCountBeforeReload2);
+
+      await page.click('#now-playing-trigger');
+      await page.locator('#now-playing-dialog').waitFor({ state: 'visible' });
+      await page.click('#np-play-pause-btn');
+      await waitForCondition(() => fake.playRequests.length >= playCountBeforeReload2 + 1);
+      expect(fake.playRequests.at(-1)).toMatchObject({
+        deviceId: 'fake-device-1',
+        body: {
+          context_uri: 'spotify:playlist:playlist-ok',
+          offset: { uri: 'spotify:track:track-1' },
+          position_ms: resumedPos,
+        },
+      });
+      expect(await page.evaluate(() => (window as any).__fakeSpotifyPlayer.activated)).toBe(true);
+
+      // 5. After resumed track finishes, the restored playlist queue auto-advances to Track 2.
+      const playCountBeforeEnd = fake.playRequests.length;
+      await page.evaluate(() => {
+        const player = (window as any).__fakeSpotifyPlayer;
+        const track1 = {
+          id: 'track-1',
+          uri: 'spotify:track:track-1',
+          type: 'track',
+          media_type: 'audio',
+          name: 'Midnight Signal',
+          duration_ms: 215_000,
+          artists: [{ name: 'The Oscillators' }],
+          album: { name: 'Test Patterns', uri: 'spotify:album:album-1', images: [] },
+        };
+        player.emit('player_state_changed', {
+          paused: false,
+          position: 210_000,
+          duration: 215_000,
+          context: { uri: 'spotify:playlist:playlist-ok' },
+          track_window: { current_track: track1, next_tracks: [], previous_tracks: [] },
+        });
+        player.emit('player_state_changed', {
+          paused: true,
+          position: 0,
+          duration: 215_000,
+          context: { uri: 'spotify:playlist:playlist-ok' },
+          track_window: { current_track: track1, next_tracks: [], previous_tracks: [track1] },
+        });
+      });
+      await waitForCondition(() => fake.playRequests.length >= playCountBeforeEnd + 1);
+      expect(fake.playRequests.at(-1)).toMatchObject({
+        deviceId: 'fake-device-1',
+        body: {
+          context_uri: 'spotify:playlist:playlist-ok',
+          offset: { uri: 'spotify:track:track-2' },
+        },
+      });
+
+      // 6. Cold-transferred paused state on restart (SDK pushes paused state on an unactivated player):
+      //    Play must still activate synchronously and explicitly call PUT /me/player/play on own device_id.
+      await page.click('#np-close-btn');
+      await page.reload();
+      await page.waitForSelector('#app-view:not([hidden])');
+      await page.waitForFunction(
+        () => document.querySelector('#device-status')?.textContent?.includes('Player ready'),
+      );
+      const playCountBeforeColdTransfer = fake.playRequests.length;
+      await page.evaluate(() => {
+        (window as any).__fakeSpotifyPlayer.emit('player_state_changed', {
+          paused: true,
+          position: 42_000,
+          duration: 215_000,
+          context: { uri: 'spotify:playlist:playlist-ok' },
+          track_window: {
+            current_track: {
+              id: 'track-1',
+              uri: 'spotify:track:track-1',
+              type: 'track',
+              media_type: 'audio',
+              name: 'Midnight Signal',
+              duration_ms: 215_000,
+              artists: [{ name: 'The Oscillators' }],
+              album: { name: 'Test Patterns', uri: 'spotify:album:album-1', images: [] },
+            },
+            next_tracks: [],
+            previous_tracks: [],
+          },
+        });
+      });
+      expect(await page.evaluate(() => (window as any).__fakeSpotifyPlayer.activated)).toBe(false);
+      await page.click('#play-pause-btn');
+      await waitForCondition(() => fake.playRequests.length >= playCountBeforeColdTransfer + 1);
+      expect(fake.playRequests.at(-1)).toMatchObject({
+        deviceId: 'fake-device-1',
+        body: {
+          context_uri: 'spotify:playlist:playlist-ok',
+          offset: { uri: 'spotify:track:track-1' },
+          position_ms: 42_000,
+        },
+      });
+      expect(await page.evaluate(() => (window as any).__fakeSpotifyPlayer.activated)).toBe(true);
+
+      // 7. Sign out deletes persisted last playback from localStorage completely.
+      await page.click('#logout-btn');
+      await page.waitForSelector('#auth-view:not([hidden])');
+      const afterLogout = await page.evaluate(() => ({
+        localLen: localStorage.length,
+        sessionLen: sessionStorage.length,
+      }));
+      expect(afterLogout).toEqual({ localLen: 0, sessionLen: 0 });
+
+      // Signing back in starts clean with "Nothing playing".
+      await signIn(page);
+      expect(await page.textContent('#now-title')).toBe('Nothing playing');
+    } finally {
+      await context.close();
+    }
+  });
+
+  it('falls back to GET /me/player when localStorage is empty, falls back to track URI on stale context 400, and enforces fail-closed audio-only filtering on restored tracks', async (ctx) => {
+    if (!browser) {
+      ctx.skip();
+      return;
+    }
+
+    const context = await browser.newContext();
+    const page = await context.newPage();
+    try {
+      // 1. Server-side fallback (GET /me/player) with an allowed music track in an album context.
+      fake.serverPlaybackState = {
+        currently_playing_type: 'track',
+        is_playing: false,
+        progress_ms: 45_000,
+        context: { uri: 'spotify:album:album-1', type: 'album' },
+        item: {
+          id: 'track-1',
+          uri: 'spotify:track:track-1',
+          type: 'track',
+          name: 'Midnight Signal',
+          duration_ms: 215_000,
+          is_local: false,
+          artists: [{ id: 'artist-1', name: 'The Oscillators' }],
+          album: {
+            id: 'album-1',
+            uri: 'spotify:album:album-1',
+            name: 'Test Patterns',
+            images: [{ url: `${fake.baseUrl}/art/album-1-640.svg`, width: 640, height: 640 }],
+          },
+        },
+      };
+
+      await signIn(page);
+      await page.waitForFunction(
+        () => document.querySelector('#now-title')?.textContent === 'Midnight Signal',
+      );
+      expect(fake.playbackStateRequests).toBeGreaterThanOrEqual(1);
+      expect(fake.playRequests).toHaveLength(0); // Never autoplays!
+      expect(await page.textContent('#time-pos')).toBe('0:45');
+      expect(await page.getAttribute('#play-pause-btn', 'aria-label')).toBe('Play');
+
+      // 2. If Spotify rejects the saved context_uri/offset with 400 (e.g. removed from playlist),
+      //    Tonspur falls back once to playing the track URI directly at the saved position.
+      fake.forceNextPlayError = { status: 400, message: 'Invalid offset for context' };
+      await page.click('#play-pause-btn');
+      await waitForCondition(() => fake.playRequests.length >= 2);
+      expect(fake.playRequests[0]).toMatchObject({
+        deviceId: 'fake-device-1',
+        body: {
+          context_uri: 'spotify:album:album-1',
+          offset: { uri: 'spotify:track:track-1' },
+          position_ms: 45_000,
+        },
+      });
+      expect(fake.playRequests[1]).toMatchObject({
+        deviceId: 'fake-device-1',
+        body: {
+          uris: ['spotify:track:track-1'],
+          position_ms: 45_000,
+        },
+      });
+
+      // 3. Tampered video episode in localStorage is rejected fail-closed and purged on restart.
+      //    Navigate to a same-origin static asset first so pagehide on the previous app page
+      //    completes before we tamper localStorage for the next cold boot.
+      fake.serverPlaybackState = null;
+      await page.goto(`${web.baseUrl}/config.json`);
+      await page.evaluate(() => {
+        localStorage.setItem(
+          'tonspur_last_playback',
+          JSON.stringify({
+            version: 1,
+            userId: 'user-1',
+            track: {
+              id: 'ep-video-1',
+              uri: 'spotify:episode:ep-video-1',
+              type: 'episode',
+              media_type: 'video',
+              name: 'Sneaky Video Episode',
+              duration_ms: 1_200_000,
+            },
+            positionMs: 12_000,
+            durationMs: 1_200_000,
+          }),
+        );
+      });
+      await page.goto(web.baseUrl);
+      await page.waitForSelector('#app-view:not([hidden])');
+      await page.waitForFunction(
+        () => document.querySelector('#device-status')?.textContent?.includes('Player ready'),
+      );
+      expect(await page.textContent('#now-title')).toBe('Nothing playing');
+      expect(await page.evaluate(() => localStorage.getItem('tonspur_last_playback'))).toBeNull();
+
+      // 4. Server-side GET /me/player returning a video episode is blocked fail-closed.
+      fake.serverPlaybackState = {
+        currently_playing_type: 'episode',
+        is_playing: false,
+        progress_ms: 30_000,
+        item: {
+          id: 'ep-video-1',
+          uri: 'spotify:episode:ep-video-1',
+          type: 'episode',
+          name: 'Video Episode Hidden',
+          duration_ms: 1_200_000,
+          show: { id: 'show-video-1', name: 'Studio Cameras Live', media_type: 'video' },
+        },
+      };
+      await page.reload();
+      await page.waitForSelector('#app-view:not([hidden])');
+      await page.waitForFunction(
+        () => document.querySelector('#device-status')?.textContent?.includes('Player ready'),
+      );
+      await page.waitForTimeout(150);
+      expect(await page.textContent('#now-title')).toBe('Nothing playing');
+      expect(await page.evaluate(() => localStorage.getItem('tonspur_last_playback'))).toBeNull();
+
+      // 5. Runtime video kill-switch also clears persisted last playback from localStorage.
+      await page.evaluate(() => {
+        localStorage.setItem(
+          'tonspur_last_playback',
+          JSON.stringify({
+            version: 1,
+            userId: 'user-1',
+            track: {
+              id: 'track-1',
+              uri: 'spotify:track:track-1',
+              type: 'track',
+              media_type: 'audio',
+              name: 'Midnight Signal',
+              duration_ms: 215_000,
+            },
+            positionMs: 5_000,
+            durationMs: 215_000,
+          }),
+        );
+        (window as any).__fakeSpotifyPlayer.emit('player_state_changed', {
+          paused: false,
+          position: 1000,
+          duration: 600_000,
+          track_window: {
+            current_track: {
+              id: 'ep-video-sneaky',
+              uri: 'spotify:episode:ep-video-sneaky',
+              type: 'episode',
+              media_type: 'video',
+              name: 'Sneaky Video Episode',
+              artists: [],
+              album: { name: 'Video Show', images: [] },
+            },
+          },
+        });
+      });
+      await page.locator('[data-testid="video-blocked-notice"]').waitFor();
+      expect(await page.evaluate(() => localStorage.getItem('tonspur_last_playback'))).toBeNull();
+    } finally {
+      await context.close();
+    }
+  });
 });
