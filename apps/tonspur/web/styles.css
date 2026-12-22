@@ -415,6 +415,7 @@ body.modal-open .notices .notice {
   grid-template-columns: minmax(180px, 1fr) minmax(240px, 1.4fr) minmax(160px, 1fr);
   gap: 1rem;
   align-items: center;
+  cursor: pointer;
 }
 
 .now-playing {
@@ -496,12 +497,16 @@ body.modal-open .notices .notice {
   display: flex;
   align-items: center;
   gap: 0.5rem;
+  padding: 0.45rem 0;
+  margin: -0.25rem 0;
   font-size: 0.78rem;
   color: var(--muted);
+  cursor: default;
 }
 
 .progress-row input {
   flex: 1;
+  cursor: pointer;
 }
 
 .player-extra {
@@ -1132,13 +1137,15 @@ body.modal-open .notices .notice {
   .progress-row {
     grid-area: progress;
     gap: 0.4rem;
+    padding: 0.55rem 0;
+    margin: -0.2rem 0;
     font-size: 0.7rem;
     line-height: 1;
   }
 
   #seek-slider {
     height: 4px;
-    margin: 5px 0;
+    margin: 0;
   }
 
   .player-extra {

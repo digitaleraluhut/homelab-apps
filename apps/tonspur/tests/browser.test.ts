@@ -2459,4 +2459,104 @@ describe('tonspur browser contract tests', () => {
       await context.close();
     }
   });
+
+  it('opens fullscreen Now Playing by tapping anywhere on the mini-player bar except buttons, links, and slider/scrubbing zone, with accessible keyboard trigger and no nested buttons', async (ctx) => {
+    if (!browser) {
+      ctx.skip();
+      return;
+    }
+
+    for (const vp of [
+      { width: 1280, height: 800, label: 'desktop' },
+      { width: 390, height: 844, label: 'mobile' },
+    ]) {
+      const context = await browser.newContext({ viewport: { width: vp.width, height: vp.height } });
+      const page = await context.newPage();
+      try {
+        await signIn(page);
+        await page.evaluate((baseUrl) => {
+          (window as any).__fakeSpotifyPlayer.emit('player_state_changed', {
+            paused: false,
+            position: 45_000,
+            duration: 215_000,
+            track_window: {
+              current_track: {
+                id: 'track-1',
+                uri: 'spotify:track:track-1',
+                type: 'track',
+                media_type: 'audio',
+                name: 'Midnight Signal',
+                artists: [{ id: 'artist-1', uri: 'spotify:artist:artist-1', name: 'The Oscillators' }],
+                album: {
+                  name: 'Test Patterns',
+                  uri: 'spotify:album:album-1',
+                  images: [{ url: `${baseUrl}/art/album-1-640.svg`, width: 640, height: 640 }],
+                },
+              },
+            },
+          });
+        }, fake.baseUrl);
+
+        const dialog = page.locator('#now-playing-dialog');
+
+        // No nested buttons anywhere in the mini-player bar; trigger has valid ARIA.
+        expect(await page.locator('#player-bar button button').count()).toBe(0);
+        expect(await page.getAttribute('#now-playing-trigger', 'aria-haspopup')).toBe('dialog');
+        expect(await page.getAttribute('#now-playing-trigger', 'aria-expanded')).toBe('false');
+
+        // Keyboard Enter on trigger opens dialog, Escape restores focus.
+        await page.locator('#now-playing-trigger').focus();
+        await page.keyboard.press('Enter');
+        await dialog.waitFor({ state: 'visible' });
+        expect(await page.getAttribute('#now-playing-trigger', 'aria-expanded')).toBe('true');
+        await page.keyboard.press('Escape');
+        await dialog.waitFor({ state: 'hidden' });
+        expect(await page.evaluate(() => document.activeElement?.id)).toBe('now-playing-trigger');
+
+        // Clicking empty / non-control areas of the mini-player bar opens the fullscreen view.
+        if (vp.label === 'desktop') {
+          await page.click('#device-status');
+          await dialog.waitFor({ state: 'visible' });
+          await page.click('#np-close-btn');
+          await dialog.waitFor({ state: 'hidden' });
+        } else {
+          // On mobile, click in the top padding / empty right edge of the mini-player bar (away from slider/buttons).
+          const barBox = (await page.locator('#player-bar').boundingBox())!;
+          const nowBox = (await page.locator('#now-playing').boundingBox())!;
+          await page.mouse.click(nowBox.x + nowBox.width - 4, barBox.y + 4);
+          await dialog.waitFor({ state: 'visible' });
+          await page.click('#np-close-btn');
+          await dialog.waitFor({ state: 'hidden' });
+        }
+
+        // Buttons and album link must NOT open fullscreen.
+        await page.click('#prev-btn');
+        await page.click('#play-pause-btn');
+        await page.click('#next-btn');
+        if (vp.label === 'desktop') {
+          await page.click('#now-album');
+        }
+        expect(await dialog.isVisible()).toBe(false);
+
+        // Clicking slider, time labels, and generous margin around slider must NOT open fullscreen.
+        await page.click('#time-pos');
+        await page.click('#time-dur');
+        await page.click('#seek-slider');
+        const sliderBox = (await page.locator('#seek-slider').boundingBox())!;
+        await page.mouse.click(sliderBox.x + sliderBox.width / 2, sliderBox.y - 8);
+        await page.mouse.click(sliderBox.x + sliderBox.width / 2, sliderBox.y + sliderBox.height + 8);
+        expect(await dialog.isVisible()).toBe(false);
+
+        // Scrubbing the slider and dragging pointer UP onto the bar before releasing must NEVER open fullscreen.
+        const barBox = (await page.locator('#player-bar').boundingBox())!;
+        await page.mouse.move(sliderBox.x + sliderBox.width * 0.25, sliderBox.y + sliderBox.height / 2);
+        await page.mouse.down();
+        await page.mouse.move(sliderBox.x + sliderBox.width * 0.6, barBox.y + 6, { steps: 4 });
+        await page.mouse.up();
+        expect(await dialog.isVisible()).toBe(false);
+      } finally {
+        await context.close();
+      }
+    }
+  });
 });

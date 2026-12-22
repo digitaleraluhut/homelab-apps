@@ -277,12 +277,13 @@ function commitSeek(targetPositionMs) {
   }
 }
 
-function bindSeekSlider(slider) {
+function bindSeekSlider(slider, { onScrubActivity } = {}) {
   if (!slider) return;
   let pendingSeekCommit = false;
   let lastReleaseCommit = null;
 
   const beginScrub = () => {
+    onScrubActivity?.();
     if (playbackClock.activeScrubSlider === slider) return;
     playbackClock.activeScrubSlider = slider;
     pendingSeekCommit = false;
@@ -292,6 +293,7 @@ function bindSeekSlider(slider) {
 
   const endScrub = ({ commitIfPending = false } = {}) => {
     if (playbackClock.activeScrubSlider !== slider) return;
+    onScrubActivity?.();
     playbackClock.activeScrubSlider = null;
     if (commitIfPending && pendingSeekCommit) {
       pendingSeekCommit = false;
@@ -309,6 +311,7 @@ function bindSeekSlider(slider) {
   slider.addEventListener('touchstart', beginScrub, { passive: true });
 
   slider.addEventListener('input', () => {
+    onScrubActivity?.();
     const previewPos = Number(slider.value);
     if (playbackClock.activeScrubSlider === slider) {
       pendingSeekCommit = true;
@@ -317,6 +320,7 @@ function bindSeekSlider(slider) {
   });
 
   slider.addEventListener('change', () => {
+    onScrubActivity?.();
     const val = Number(slider.value);
     pendingSeekCommit = false;
     playbackClock.activeScrubSlider = null;
@@ -1732,8 +1736,72 @@ function bindEvents() {
     if (q) runSearch(q);
   });
 
-  els.nowPlaying.addEventListener('click', (e) => {
-    if (e.target.closest('#now-album')) return;
+  const MINI_BAR_EXCLUDED_SELECTOR =
+    'button:not(#now-playing-trigger), a[href], input, select, textarea, label, .progress-row';
+  const MINI_SLIDER_GUARD_Y = 16;
+  const MINI_SLIDER_GUARD_X = 12;
+  const MINI_SCRUB_CLICK_SUPPRESS_MS = 400;
+  let lastMiniScrubAt = 0;
+  let miniPointerStartedExcluded = false;
+  let miniPointerStartedAllowed = false;
+
+  const isPointNearMiniSlider = (clientX, clientY) => {
+    if (!els.seekSlider || !Number.isFinite(clientX) || !Number.isFinite(clientY)) return false;
+    const sliderRect = els.seekSlider.getBoundingClientRect();
+    if (sliderRect.width <= 0 && sliderRect.height <= 0) return false;
+    const row = els.seekSlider.closest('.progress-row');
+    const rowRect = row ? row.getBoundingClientRect() : sliderRect;
+    const top = Math.min(rowRect.top, sliderRect.top - MINI_SLIDER_GUARD_Y);
+    const bottom = Math.max(rowRect.bottom, sliderRect.bottom + MINI_SLIDER_GUARD_Y);
+    const left = Math.min(rowRect.left, sliderRect.left) - MINI_SLIDER_GUARD_X;
+    const right = Math.max(rowRect.right, sliderRect.right) + MINI_SLIDER_GUARD_X;
+    return clientX >= left && clientX <= right && clientY >= top && clientY <= bottom;
+  };
+
+  const isExcludedMiniBarInteraction = (target, clientX, clientY, { isPointer = true } = {}) => {
+    const el = target instanceof Element ? target : null;
+    if (el?.closest(MINI_BAR_EXCLUDED_SELECTOR)) return true;
+    if (isPointer && !el?.closest('#now-playing-trigger, #now-art') && isPointNearMiniSlider(clientX, clientY)) {
+      return true;
+    }
+    return false;
+  };
+
+  els.playerBar.addEventListener('pointerdown', (e) => {
+    const excluded = isExcludedMiniBarInteraction(e.target, e.clientX, e.clientY);
+    miniPointerStartedExcluded = excluded;
+    miniPointerStartedAllowed = !excluded;
+  });
+  els.playerBar.addEventListener(
+    'touchstart',
+    (e) => {
+      const touch = e.touches?.[0];
+      if (!touch) return;
+      const excluded = isExcludedMiniBarInteraction(e.target, touch.clientX, touch.clientY);
+      miniPointerStartedExcluded = excluded;
+      miniPointerStartedAllowed = !excluded;
+    },
+    { passive: true },
+  );
+
+  els.playerBar.addEventListener('click', (e) => {
+    const startedExcluded = miniPointerStartedExcluded;
+    const startedAllowed = miniPointerStartedAllowed;
+    miniPointerStartedExcluded = false;
+    miniPointerStartedAllowed = false;
+    if (startedExcluded) return;
+    const isPointerClick = e.detail > 0;
+    if (
+      !startedAllowed &&
+      isPointerClick &&
+      (playbackClock.activeScrubSlider === els.seekSlider ||
+        Date.now() - lastMiniScrubAt < MINI_SCRUB_CLICK_SUPPRESS_MS)
+    ) {
+      return;
+    }
+    if (isExcludedMiniBarInteraction(e.target, e.clientX, e.clientY, { isPointer: isPointerClick })) {
+      return;
+    }
     openNowPlayingView();
   });
 
@@ -1798,7 +1866,11 @@ function bindEvents() {
   els.playPauseBtn.addEventListener('click', handleTogglePlay);
   els.prevBtn.addEventListener('click', handlePreviousTrack);
   els.nextBtn.addEventListener('click', handleNextTrack);
-  bindSeekSlider(els.seekSlider);
+  bindSeekSlider(els.seekSlider, {
+    onScrubActivity: () => {
+      lastMiniScrubAt = Date.now();
+    },
+  });
 
   els.npPlayPauseBtn.addEventListener('click', handleTogglePlay);
   els.npPrevBtn.addEventListener('click', handlePreviousTrack);
