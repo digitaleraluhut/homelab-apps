@@ -123,6 +123,10 @@ let isNowPlayingOpen = false;
 let nowPlayingHistoryPushed = false;
 let previousFocusEl = null;
 let currentPlayingTrack = null;
+let lastNpTrackKey = null;
+let lastNpTrackTitle = null;
+let lastNpArtistKey = null;
+let pendingNpArtistScrollReset = false;
 
 const PROGRESS_TICK_MS = 250;
 const LAST_PLAYBACK_PERSIST_INTERVAL_MS = 5_000;
@@ -925,6 +929,37 @@ function setPlayPause(paused) {
   }
 }
 
+function updateNpSubtitleFade() {
+  const el = els.npSubtitle;
+  if (!el) return;
+  if (!isNowPlayingOpen) {
+    el.removeAttribute('data-fade');
+    return;
+  }
+  const maxScroll = el.scrollWidth - el.clientWidth;
+  if (maxScroll <= 1) {
+    el.removeAttribute('data-fade');
+    return;
+  }
+  const canLeft = el.scrollLeft > 1;
+  const canRight = el.scrollLeft < maxScroll - 1;
+  if (canLeft && canRight) {
+    el.dataset.fade = 'both';
+  } else if (canLeft) {
+    el.dataset.fade = 'left';
+  } else if (canRight) {
+    el.dataset.fade = 'right';
+  } else {
+    el.removeAttribute('data-fade');
+  }
+}
+
+function resetNpSubtitleScroll() {
+  els.npSubtitle.scrollLeft = 0;
+  pendingNpArtistScrollReset = !isNowPlayingOpen;
+  updateNpSubtitleFade();
+}
+
 function openNowPlayingView() {
   if (isNowPlayingOpen || els.playerBar.hidden) return;
   const active = document.activeElement;
@@ -932,6 +967,11 @@ function openNowPlayingView() {
     active instanceof HTMLElement && active !== document.body ? active : els.nowPlayingTrigger;
   isNowPlayingOpen = true;
   els.nowPlayingDialog.hidden = false;
+  if (pendingNpArtistScrollReset) {
+    els.npSubtitle.scrollLeft = 0;
+    pendingNpArtistScrollReset = false;
+  }
+  updateNpSubtitleFade();
   els.nowPlayingTrigger.setAttribute('aria-expanded', 'true');
   document.body.classList.add('modal-open');
   nowPlayingHistoryPushed = true;
@@ -1546,10 +1586,18 @@ function updateNowPlaying(state) {
       els.nowSubtitle.textContent = 'Video content is not permitted';
       els.nowArt.hidden = true;
       els.npTitle.textContent = 'Playback blocked';
+      lastNpTrackKey = null;
+      lastNpTrackTitle = null;
+      lastNpArtistKey = null;
       els.npSubtitle.textContent = 'Video content is not permitted';
+      resetNpSubtitleScroll();
       els.npArt.hidden = true;
       els.npArtPlaceholder.hidden = false;
       els.npBackdropImg.hidden = true;
+    } else {
+      lastNpTrackKey = null;
+      lastNpTrackTitle = null;
+      lastNpArtistKey = null;
     }
     return;
   }
@@ -1575,35 +1623,51 @@ function updateNowPlaying(state) {
   els.nowSubtitle.textContent = subtitleText;
   els.npTitle.textContent = titleText;
 
-  els.npSubtitle.replaceChildren();
-  if (rawArtists.length > 0) {
-    for (const artist of rawArtists) {
-      const artistId = extractArtistId(artist);
-      if (artistId) {
-        const artistRef = { id: artistId, name: artist.name };
-        const btn = document.createElement('button');
-        btn.type = 'button';
-        btn.className = 'np-meta-btn np-artist-btn';
-        btn.dataset.artistId = artistId;
-        btn.setAttribute('aria-label', `Artist: ${artist.name}`);
-        setNpMetaButtonContent(btn, artist.name);
-        btn.addEventListener('click', () => {
-          closeNowPlayingView({ restoreFocus: false });
-          openArtistDetail(artistRef);
-        });
-        els.npSubtitle.appendChild(btn);
-      } else {
-        const span = document.createElement('span');
-        span.className = 'np-subtitle-text';
-        span.textContent = artist.name;
-        els.npSubtitle.appendChild(span);
+  const artistKey =
+    rawArtists.length > 0
+      ? rawArtists.map((a) => `${extractArtistId(a)}\0${a.name}`).join('\x1f')
+      : `\x1e${subtitleText}`;
+  const trackKey = track.uri || track.id || `${titleText}\0${artistKey}`;
+  const trackChanged = trackKey !== lastNpTrackKey || titleText !== lastNpTrackTitle;
+  const artistsChanged = artistKey !== lastNpArtistKey;
+
+  if (trackChanged || artistsChanged) {
+    els.npSubtitle.replaceChildren();
+    if (rawArtists.length > 0) {
+      for (const artist of rawArtists) {
+        const artistId = extractArtistId(artist);
+        if (artistId) {
+          const artistRef = { id: artistId, name: artist.name };
+          const btn = document.createElement('button');
+          btn.type = 'button';
+          btn.className = 'np-meta-btn np-artist-btn';
+          btn.dataset.artistId = artistId;
+          btn.setAttribute('aria-label', `Artist: ${artist.name}`);
+          setNpMetaButtonContent(btn, artist.name);
+          btn.addEventListener('click', () => {
+            closeNowPlayingView({ restoreFocus: false });
+            openArtistDetail(artistRef);
+          });
+          els.npSubtitle.appendChild(btn);
+        } else {
+          const span = document.createElement('span');
+          span.className = 'np-subtitle-text';
+          span.textContent = artist.name;
+          els.npSubtitle.appendChild(span);
+        }
       }
+    } else if (subtitleText) {
+      const span = document.createElement('span');
+      span.className = 'np-subtitle-text';
+      span.textContent = subtitleText;
+      els.npSubtitle.appendChild(span);
     }
-  } else if (subtitleText) {
-    const span = document.createElement('span');
-    span.className = 'np-subtitle-text';
-    span.textContent = subtitleText;
-    els.npSubtitle.appendChild(span);
+    lastNpTrackKey = trackKey;
+    lastNpTrackTitle = titleText;
+    lastNpArtistKey = artistKey;
+    resetNpSubtitleScroll();
+  } else {
+    updateNpSubtitleFade();
   }
 
   // Album of the current track, opened in the app; the SDK gives its uri (spotify:album:<id>).
@@ -1687,7 +1751,11 @@ function resetNowPlayingUi() {
   els.nowAlbum.textContent = '';
   els.nowAlbum.onclick = null;
   els.npTitle.textContent = 'Nothing playing';
+  lastNpTrackKey = null;
+  lastNpTrackTitle = null;
+  lastNpArtistKey = null;
   els.npSubtitle.replaceChildren();
+  resetNpSubtitleScroll();
   els.npArt.hidden = true;
   els.npArt.removeAttribute('src');
   els.npArtPlaceholder.hidden = false;
@@ -2042,7 +2110,10 @@ function bindEvents() {
   els.nowPlayingDialog.addEventListener(
     'touchstart',
     (e) => {
-      if (e.touches.length !== 1 || e.target.closest('input[type="range"]')) {
+      if (
+        e.touches.length !== 1 ||
+        (e.target instanceof Element && e.target.closest('input[type="range"], #np-subtitle'))
+      ) {
         swipeStartY = null;
         return;
       }
@@ -2069,6 +2140,137 @@ function bindEvents() {
     },
     { passive: true },
   );
+
+  // Horizontal artist row: edge fade, keyboard focus visibility, and swipe-vs-click guard.
+  const ARTIST_ROW_DRAG_PX = 8;
+  let artistRowPointerActive = false;
+  let artistRowTracking = false;
+  let artistRowStartX = 0;
+  let artistRowStartScrollLeft = 0;
+  let artistRowDragged = false;
+  let artistRowSuppressClickUntil = 0;
+
+  const beginArtistRowGesture = (clientX) => {
+    artistRowPointerActive = true;
+    artistRowTracking = true;
+    artistRowStartX = clientX;
+    artistRowStartScrollLeft = els.npSubtitle.scrollLeft;
+    artistRowDragged = false;
+    artistRowSuppressClickUntil = 0;
+  };
+
+  const moveArtistRowGesture = (clientX) => {
+    if (!artistRowTracking) return;
+    if (
+      Math.abs(clientX - artistRowStartX) >= ARTIST_ROW_DRAG_PX ||
+      Math.abs(els.npSubtitle.scrollLeft - artistRowStartScrollLeft) >= 2
+    ) {
+      artistRowDragged = true;
+      artistRowSuppressClickUntil = Date.now() + 400;
+    }
+  };
+
+  const endArtistRowGesture = (clientX) => {
+    if (
+      artistRowTracking &&
+      ((Number.isFinite(clientX) && Math.abs(clientX - artistRowStartX) >= ARTIST_ROW_DRAG_PX) ||
+        Math.abs(els.npSubtitle.scrollLeft - artistRowStartScrollLeft) >= 2)
+    ) {
+      artistRowDragged = true;
+    }
+    if (artistRowDragged) {
+      artistRowSuppressClickUntil = Date.now() + 400;
+    }
+    artistRowTracking = false;
+    artistRowPointerActive = false;
+  };
+
+  els.npSubtitle.addEventListener('pointerdown', (e) => {
+    if (!e.isPrimary || (e.pointerType === 'mouse' && e.button !== 0)) return;
+    beginArtistRowGesture(e.clientX);
+  });
+  els.npSubtitle.addEventListener('pointermove', (e) => {
+    if (!e.isPrimary) return;
+    moveArtistRowGesture(e.clientX);
+  });
+  els.npSubtitle.addEventListener(
+    'touchstart',
+    (e) => {
+      if (e.touches.length !== 1) return;
+      beginArtistRowGesture(e.touches[0].clientX);
+    },
+    { passive: true },
+  );
+  els.npSubtitle.addEventListener(
+    'touchmove',
+    (e) => {
+      if (e.touches.length !== 1) return;
+      moveArtistRowGesture(e.touches[0].clientX);
+    },
+    { passive: true },
+  );
+  window.addEventListener('pointerup', (e) => {
+    if (!artistRowPointerActive && !artistRowTracking) return;
+    endArtistRowGesture(e.clientX);
+  });
+  window.addEventListener('pointercancel', () => {
+    if (!artistRowPointerActive && !artistRowTracking) return;
+    endArtistRowGesture(NaN);
+  });
+  window.addEventListener(
+    'touchend',
+    (e) => {
+      if (!artistRowPointerActive && !artistRowTracking && !artistRowDragged) return;
+      endArtistRowGesture(e.changedTouches?.[0]?.clientX ?? NaN);
+    },
+    { passive: true },
+  );
+  window.addEventListener(
+    'touchcancel',
+    () => {
+      if (!artistRowPointerActive && !artistRowTracking && !artistRowDragged) return;
+      endArtistRowGesture(NaN);
+    },
+    { passive: true },
+  );
+  els.npSubtitle.addEventListener(
+    'scroll',
+    () => {
+      if (
+        (artistRowPointerActive || artistRowTracking) &&
+        Math.abs(els.npSubtitle.scrollLeft - artistRowStartScrollLeft) >= 2
+      ) {
+        artistRowDragged = true;
+        artistRowSuppressClickUntil = Date.now() + 400;
+      }
+      updateNpSubtitleFade();
+    },
+    { passive: true },
+  );
+  els.npSubtitle.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' || e.key === ' ') {
+      artistRowDragged = false;
+      artistRowSuppressClickUntil = 0;
+    }
+  });
+  els.npSubtitle.addEventListener(
+    'click',
+    (e) => {
+      if (artistRowDragged || Date.now() < artistRowSuppressClickUntil) {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        artistRowDragged = false;
+        artistRowSuppressClickUntil = 0;
+      }
+    },
+    { capture: true },
+  );
+  els.npSubtitle.addEventListener('focusin', (e) => {
+    if (artistRowPointerActive || !(e.target instanceof HTMLElement)) return;
+    e.target.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+    updateNpSubtitleFade();
+  });
+  window.addEventListener('resize', updateNpSubtitleFade);
 
   els.playPauseBtn.addEventListener('click', handleTogglePlay);
   els.prevBtn.addEventListener('click', handlePreviousTrack);

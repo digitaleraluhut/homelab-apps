@@ -2773,4 +2773,271 @@ describe('tonspur browser contract tests', () => {
       await context.close();
     }
   });
+
+  it('renders fullscreen multi-artist buttons in one horizontally scrollable row at 390x844, preserves scroll across state updates, resets on track change, blocks swipe-dismiss/click, and keeps keyboard focus unclipped', async (ctx) => {
+    if (!browser) {
+      ctx.skip();
+      return;
+    }
+
+    const context = await browser.newContext({ viewport: { width: 390, height: 844 }, hasTouch: true });
+    const page = await context.newPage();
+    try {
+      await signIn(page);
+
+      const fourArtists = [
+        { uri: 'spotify:artist:artist-1', name: 'The Oscillators' },
+        { uri: 'spotify:artist:artist-2', name: 'Pulse Ensemble' },
+        { uri: 'spotify:artist:artist-3', name: 'Analog Horizon' },
+        { uri: 'spotify:artist:artist-4', name: 'Velvet Synthesizer' },
+      ];
+
+      const emitFourArtistTrack = (opts: {
+        id?: string;
+        name?: string;
+        paused?: boolean;
+        position?: number;
+        artists?: Array<{ uri: string; name: string }>;
+      } = {}) =>
+        page.evaluate(
+          ({ baseUrl, o }) => {
+            const trackId = o.id ?? 'track-1';
+            (window as any).__fakeSpotifyPlayer.emit('player_state_changed', {
+              paused: o.paused ?? false,
+              position: o.position ?? 45_000,
+              duration: 215_000,
+              track_window: {
+                current_track: {
+                  id: trackId,
+                  uri: `spotify:track:${trackId}`,
+                  type: 'track',
+                  media_type: 'audio',
+                  name: o.name ?? 'Midnight Signal',
+                  artists: o.artists,
+                  album: {
+                    name: 'Test Patterns',
+                    uri: 'spotify:album:album-1',
+                    images: [{ url: `${baseUrl}/art/album-1-640.svg`, width: 640, height: 640 }],
+                  },
+                },
+              },
+            });
+          },
+          { baseUrl: fake.baseUrl, o: { ...opts, artists: opts.artists ?? fourArtists } },
+        );
+
+      await emitFourArtistTrack();
+
+      await page.click('#now-playing-trigger');
+      const dialog = page.locator('#now-playing-dialog');
+      await dialog.waitFor({ state: 'visible' });
+
+      // 1. All 4 artists sit on ONE horizontal row, overflow horizontally without squishing,
+      //    album stays cleanly below, '+' button is never overlapped, scrollbar is hidden.
+      const layout = await page.evaluate(() => {
+        const sub = document.querySelector('#np-subtitle') as HTMLElement;
+        const buttons = [...sub.querySelectorAll('button.np-artist-btn')] as HTMLElement[];
+        const album = document.querySelector('#np-album') as HTMLElement;
+        const addBtn = document.querySelector('#np-add-to-playlist-btn') as HTMLElement;
+        const subStyle = getComputedStyle(sub);
+        const subRect = sub.getBoundingClientRect();
+        const albumRect = album.getBoundingClientRect();
+        const addRect = addBtn.getBoundingClientRect();
+        const btnMetrics = buttons.map((b) => {
+          const r = b.getBoundingClientRect();
+          const label = b.querySelector('.np-meta-label') as HTMLElement;
+          const style = getComputedStyle(b);
+          return {
+            id: b.dataset.artistId,
+            top: r.top,
+            bottom: r.bottom,
+            left: r.left,
+            right: r.right,
+            width: r.width,
+            height: r.height,
+            flexShrink: style.flexShrink,
+            whiteSpace: style.whiteSpace,
+            labelScrollWidth: label.scrollWidth,
+            labelClientWidth: label.clientWidth,
+          };
+        });
+        return {
+          count: buttons.length,
+          scrollWidth: sub.scrollWidth,
+          clientWidth: sub.clientWidth,
+          scrollLeft: sub.scrollLeft,
+          fade: sub.dataset.fade ?? null,
+          flexWrap: subStyle.flexWrap,
+          overflowX: subStyle.overflowX,
+          scrollbarWidth: subStyle.scrollbarWidth,
+          subRect: { top: subRect.top, bottom: subRect.bottom, left: subRect.left, right: subRect.right },
+          albumRect: { top: albumRect.top, bottom: albumRect.bottom },
+          addRect: { left: addRect.left, right: addRect.right },
+          pageScrollWidth: document.documentElement.scrollWidth,
+          pageClientWidth: document.documentElement.clientWidth,
+          btnMetrics,
+        };
+      });
+
+      expect(layout.count).toBe(4);
+      expect(layout.flexWrap).toBe('nowrap');
+      expect(layout.overflowX).toBe('auto');
+      expect(layout.scrollbarWidth).toBe('none');
+      expect(layout.scrollWidth).toBeGreaterThan(layout.clientWidth);
+      expect(layout.scrollLeft).toBe(0);
+      expect(layout.fade).toBe('right');
+      expect(layout.pageScrollWidth).toBeLessThanOrEqual(layout.pageClientWidth);
+      expect(layout.subRect.right).toBeLessThanOrEqual(layout.addRect.left + 0.5);
+
+      const firstBtn = layout.btnMetrics[0];
+      for (let i = 0; i < layout.btnMetrics.length; i++) {
+        const b = layout.btnMetrics[i];
+        expect(Math.abs(b.top - firstBtn.top)).toBeLessThanOrEqual(1);
+        expect(Math.abs(b.bottom - firstBtn.bottom)).toBeLessThanOrEqual(1);
+        expect(b.height).toBeGreaterThanOrEqual(44);
+        expect(b.flexShrink).toBe('0');
+        expect(b.whiteSpace).toBe('nowrap');
+        expect(b.labelScrollWidth).toBeLessThanOrEqual(b.labelClientWidth + 1);
+        if (i > 0) {
+          expect(b.left).toBeGreaterThan(layout.btnMetrics[i - 1].right);
+        }
+      }
+      expect(layout.albumRect.top - firstBtn.bottom).toBeGreaterThanOrEqual(10);
+
+      // 2. Scrolling updates edge fade and is PRESERVED across state updates of the same track,
+      //    while a track change resets scrollLeft back to 0.
+      const midScroll = await page.evaluate(() => {
+        const sub = document.querySelector('#np-subtitle') as HTMLElement;
+        (window as any).__artistBtnRef = sub.querySelector('button.np-artist-btn');
+        sub.scrollLeft = 140;
+        sub.dispatchEvent(new Event('scroll'));
+        return { scrollLeft: sub.scrollLeft, fade: sub.dataset.fade ?? null };
+      });
+      expect(midScroll.scrollLeft).toBeGreaterThanOrEqual(100);
+      expect(midScroll.fade).toBe('both');
+
+      // Emit a state update for the SAME track (paused + updated position).
+      await emitFourArtistTrack({ paused: true, position: 98_000 });
+      const afterStateUpdate = await page.evaluate(() => {
+        const sub = document.querySelector('#np-subtitle') as HTMLElement;
+        return {
+          scrollLeft: sub.scrollLeft,
+          sameNode: sub.querySelector('button.np-artist-btn') === (window as any).__artistBtnRef,
+        };
+      });
+      expect(afterStateUpdate.scrollLeft).toBe(midScroll.scrollLeft);
+      expect(afterStateUpdate.sameNode).toBe(true);
+
+      // Scroll all the way to the right end -> left fade only.
+      const endFade = await page.evaluate(() => {
+        const sub = document.querySelector('#np-subtitle') as HTMLElement;
+        sub.scrollLeft = sub.scrollWidth;
+        sub.dispatchEvent(new Event('scroll'));
+        return sub.dataset.fade ?? null;
+      });
+      expect(endFade).toBe('left');
+
+      // Track change resets scrollLeft to 0 (even if the new track also has 4 artists).
+      await emitFourArtistTrack({ id: 'track-2', name: 'Analog Drift', paused: false, position: 1_000 });
+      const afterTrackChange = await page.evaluate(() => {
+        const sub = document.querySelector('#np-subtitle') as HTMLElement;
+        return { scrollLeft: sub.scrollLeft, fade: sub.dataset.fade ?? null };
+      });
+      expect(afterTrackChange.scrollLeft).toBe(0);
+      expect(afterTrackChange.fade).toBe('right');
+
+      // 3. Keyboard focus scrolls an offscreen artist into view with its 4px focus ring unclipped.
+      await page.locator('#np-subtitle button[data-artist-id="artist-1"]').focus();
+      await page.keyboard.press('Tab');
+      await page.keyboard.press('Tab');
+      await page.keyboard.press('Tab');
+      const focusMetrics = await page.evaluate(() => {
+        const sub = document.querySelector('#np-subtitle') as HTMLElement;
+        const active = document.activeElement as HTMLElement;
+        const subRect = sub.getBoundingClientRect();
+        const btnRect = active.getBoundingClientRect();
+        return {
+          activeArtistId: active?.dataset.artistId ?? null,
+          scrollLeft: sub.scrollLeft,
+          topClearance: btnRect.top - subRect.top,
+          bottomClearance: subRect.bottom - btnRect.bottom,
+          leftClearance: btnRect.left - subRect.left,
+          rightClearance: subRect.right - btnRect.right,
+        };
+      });
+      expect(focusMetrics.activeArtistId).toBe('artist-4');
+      expect(focusMetrics.scrollLeft).toBeGreaterThan(0);
+      expect(focusMetrics.topClearance).toBeGreaterThanOrEqual(4);
+      expect(focusMetrics.bottomClearance).toBeGreaterThanOrEqual(4);
+      expect(focusMetrics.leftClearance).toBeGreaterThanOrEqual(4);
+      expect(focusMetrics.rightClearance).toBeGreaterThanOrEqual(4);
+
+      // Reset scroll to 0 to test swipe gestures on the first artist button.
+      await page.evaluate(() => {
+        const sub = document.querySelector('#np-subtitle') as HTMLElement;
+        sub.scrollLeft = 0;
+        sub.dispatchEvent(new Event('scroll'));
+      });
+
+      // 4. Touch swipe starting inside the artist row (even with downward drift) must NOT dismiss
+      //    the fullscreen dialog and must NOT count as a click on an artist.
+      await page.evaluate(() => {
+        const btn = document.querySelector('#np-subtitle button[data-artist-id="artist-1"]') as HTMLElement;
+        const rect = btn.getBoundingClientRect();
+        const startX = rect.left + rect.width * 0.8;
+        const startY = rect.top + rect.height / 2;
+        const makeTouch = (x: number, y: number) =>
+          new Touch({ identifier: 1, target: btn, clientX: x, clientY: y, pageX: x, pageY: y });
+        btn.dispatchEvent(
+          new TouchEvent('touchstart', {
+            bubbles: true,
+            cancelable: true,
+            touches: [makeTouch(startX, startY)],
+            targetTouches: [makeTouch(startX, startY)],
+            changedTouches: [makeTouch(startX, startY)],
+          }),
+        );
+        btn.dispatchEvent(
+          new TouchEvent('touchmove', {
+            bubbles: true,
+            cancelable: true,
+            touches: [makeTouch(startX - 45, startY + 80)],
+            targetTouches: [makeTouch(startX - 45, startY + 80)],
+            changedTouches: [makeTouch(startX - 45, startY + 80)],
+          }),
+        );
+        btn.dispatchEvent(
+          new TouchEvent('touchend', {
+            bubbles: true,
+            cancelable: true,
+            touches: [],
+            targetTouches: [],
+            changedTouches: [makeTouch(startX - 45, startY + 80)],
+          }),
+        );
+        // Even if a synthetic click follows right after the swipe, it must be suppressed.
+        btn.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, detail: 1 }));
+      });
+      expect(await dialog.isVisible()).toBe(true);
+      expect(fake.artistRequests).toEqual([]);
+
+      // Mouse/pointer drag across an artist button must also NOT trigger a click.
+      const btn1Box = (await page.locator('#np-subtitle button[data-artist-id="artist-1"]').boundingBox())!;
+      await page.mouse.move(btn1Box.x + btn1Box.width - 10, btn1Box.y + btn1Box.height / 2);
+      await page.mouse.down();
+      await page.mouse.move(btn1Box.x + 10, btn1Box.y + btn1Box.height / 2, { steps: 5 });
+      await page.mouse.up();
+      expect(await dialog.isVisible()).toBe(true);
+      expect(fake.artistRequests).toEqual([]);
+
+      // 5. A normal tap/click after swiping still navigates to the artist cleanly.
+      await page.locator('#np-subtitle button[data-artist-id="artist-2"]').click();
+      await dialog.waitFor({ state: 'hidden' });
+      await page.waitForSelector('[data-testid="artist-header"]');
+      expect(await page.textContent('#detail-title')).toBe('Pulse Ensemble');
+      expect(fake.artistRequests).toEqual(['artist-2']);
+    } finally {
+      await context.close();
+    }
+  });
 });
