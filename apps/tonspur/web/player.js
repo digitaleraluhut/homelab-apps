@@ -3,21 +3,12 @@
 
 import { checkPlaybackTrack } from './filter.js';
 import { getValidAccessToken } from './pkce.js';
-import { isDeviceNotFoundError } from './spotify.js';
 
 let sdkPromise = null;
 
-function getLoadedSdk() {
-  if (typeof window !== 'undefined' && window.Spotify && typeof window.Spotify.Player === 'function') {
-    return window.Spotify;
-  }
-  return null;
-}
-
 function loadSdk(sdkUrl) {
-  const existing = getLoadedSdk();
-  if (existing) {
-    return Promise.resolve(existing);
+  if (window.Spotify && typeof window.Spotify.Player === 'function') {
+    return Promise.resolve(window.Spotify);
   }
   if (sdkPromise) return sdkPromise;
 
@@ -25,11 +16,9 @@ function loadSdk(sdkUrl) {
     const prevReady = window.onSpotifyWebPlaybackSDKReady;
     window.onSpotifyWebPlaybackSDKReady = () => {
       if (typeof prevReady === 'function') prevReady();
-      const loaded = getLoadedSdk();
-      if (loaded) {
-        resolve(loaded);
+      if (window.Spotify && typeof window.Spotify.Player === 'function') {
+        resolve(window.Spotify);
       } else {
-        sdkPromise = null;
         reject(new Error('Spotify Web Playback SDK loaded without Spotify.Player.'));
       }
     };
@@ -49,10 +38,6 @@ function loadSdk(sdkUrl) {
 
 const DEFAULT_AUTO_ADVANCE_DELAY_MS = 350;
 const TRACK_END_WINDOW_MS = 3000;
-const DEFAULT_READY_TIMEOUT_MS = 10_000;
-const DEFAULT_STATE_CHECK_TIMEOUT_MS = 1_500;
-
-export const AUTOPLAY_RETRY_HINT = 'Wiedergabe wurde vom Browser blockiert. Nochmal auf Play tippen.';
 
 export function computePlaybackPosition(clock, nowMs = Date.now()) {
   if (!clock || !clock.hasTrack) return 0;
@@ -157,10 +142,8 @@ export function resolveNextAdvanceAction(queue, finishedTrack, state) {
   return { type: 'none' };
 }
 
-export function createPlayerController(config, callbacks = {}) {
+export function createPlayerController(config, callbacks) {
   let player = null;
-  let activeListeners = [];
-  let playerGeneration = 0;
   let deviceId = null;
   let lastState = null;
   let lastPlayingTrack = null;
@@ -169,10 +152,6 @@ export function createPlayerController(config, callbacks = {}) {
   let pendingAdvanceTimer = null;
   let lastAdvancedFromUri = null;
   let attemptedResumeUri = null;
-  let inFlightReconnect = null;
-  let pendingReady = null;
-  let playerActivated = false;
-  let initialized = false;
 
   function cancelPendingAdvance() {
     if (pendingAdvanceTimer !== null) {
@@ -181,75 +160,14 @@ export function createPlayerController(config, callbacks = {}) {
     }
   }
 
-  function cancelPendingReady(cancelError = null) {
-    if (!pendingReady) return;
-    const pending = pendingReady;
-    pendingReady = null;
-    if (pending.timerId !== null) {
-      clearTimeout(pending.timerId);
-    }
-    if (cancelError) {
-      pending.reject(cancelError);
-    }
-  }
-
-  function teardownPlayer({ cancelError = null } = {}) {
-    playerGeneration += 1;
-    cancelPendingAdvance();
-    cancelPendingReady(cancelError);
-
-    const oldPlayer = player;
-    const listeners = activeListeners;
-    player = null;
-    activeListeners = [];
-    deviceId = null;
-    lastState = null;
-    lastPlayingTrack = null;
-    lastAdvancedFromUri = null;
-    attemptedResumeUri = null;
-    playerActivated = false;
-
-    if (oldPlayer) {
-      if (typeof oldPlayer.removeListener === 'function') {
-        for (const [event, handler] of listeners) {
-          try {
-            oldPlayer.removeListener(event, handler);
-          } catch {
-            // ignore SDK cleanup errors
-          }
-        }
-      }
-      if (typeof oldPlayer.disconnect === 'function') {
-        try {
-          oldPlayer.disconnect();
-        } catch {
-          // ignore SDK disconnect errors
-        }
-      }
-    }
-  }
-
   function activateElement() {
     if (player && typeof player.activateElement === 'function') {
-      const generation = playerGeneration;
-      playerActivated = true;
-      try {
-        return Promise.resolve(player.activateElement()).catch(() => {
-          if (generation === playerGeneration) {
-            playerActivated = false;
-          }
-        });
-      } catch {
-        if (generation === playerGeneration) {
-          playerActivated = false;
-        }
-        return Promise.resolve();
-      }
+      return Promise.resolve(player.activateElement()).catch(() => {});
     }
     return Promise.resolve();
   }
 
-  function scheduleAutoAdvance(finishedTrack, state, generation) {
+  function scheduleAutoAdvance(finishedTrack, state) {
     cancelPendingAdvance();
     const delay =
       typeof callbacks.autoAdvanceDelayMs === 'number'
@@ -257,7 +175,6 @@ export function createPlayerController(config, callbacks = {}) {
         : DEFAULT_AUTO_ADVANCE_DELAY_MS;
     pendingAdvanceTimer = setTimeout(() => {
       pendingAdvanceTimer = null;
-      if (generation !== playerGeneration) return;
       if (userPaused || blockedByKillSwitch) return;
       if (lastState && !lastState.paused) return;
       lastAdvancedFromUri = finishedTrack.uri;
@@ -266,7 +183,7 @@ export function createPlayerController(config, callbacks = {}) {
     }, delay);
   }
 
-  function scheduleAutoResume(trackUri, generation) {
+  function scheduleAutoResume(trackUri) {
     cancelPendingAdvance();
     const delay =
       typeof callbacks.autoAdvanceDelayMs === 'number'
@@ -274,7 +191,6 @@ export function createPlayerController(config, callbacks = {}) {
         : DEFAULT_AUTO_ADVANCE_DELAY_MS;
     pendingAdvanceTimer = setTimeout(() => {
       pendingAdvanceTimer = null;
-      if (generation !== playerGeneration) return;
       if (userPaused || blockedByKillSwitch) return;
       const current = lastState?.track_window?.current_track;
       if (!lastState || !lastState.paused || !current || current.uri !== trackUri) return;
@@ -286,68 +202,39 @@ export function createPlayerController(config, callbacks = {}) {
     }, delay);
   }
 
-  function addInstanceListener(instance, generation, event, handler) {
-    const wrapped = (...args) => {
-      if (generation !== playerGeneration || instance !== player) return;
-      handler(...args);
-    };
-    instance.addListener(event, wrapped);
-    activeListeners.push([event, wrapped]);
-  }
+  async function init() {
+    const Spotify = await loadSdk(config.sdkUrl);
 
-  function createPlayerInstance(Spotify, reason = 'init') {
-    teardownPlayer({ cancelError: new Error('Player reconnecting.') });
-    const generation = playerGeneration;
-    let hasEmittedReady = false;
-
-    const instance = new Spotify.Player({
+    player = new Spotify.Player({
       name: 'Tonspur Web Player',
       getOAuthToken: (cb) => {
         getValidAccessToken(config)
           .then((token) => {
-            if (generation !== playerGeneration || instance !== player) return;
             if (token) cb(token);
           })
-          .catch((err) => {
-            if (generation !== playerGeneration || instance !== player) return;
-            callbacks.onError?.(err.message);
-          });
+          .catch((err) => callbacks.onError?.(err.message));
       },
       volume: 1,
       enableMediaSession: true,
     });
 
-    player = instance;
-
-    addInstanceListener(instance, generation, 'ready', ({ device_id } = {}) => {
-      if (!device_id) return;
+    player.addListener('ready', ({ device_id }) => {
       deviceId = device_id;
-      const readyReason = !hasEmittedReady ? reason : 'spontaneous';
-      hasEmittedReady = true;
-      if (pendingReady && pendingReady.generation === generation) {
-        const pending = pendingReady;
-        pendingReady = null;
-        if (pending.timerId !== null) clearTimeout(pending.timerId);
-        pending.resolve(device_id);
-      }
-      callbacks.onReady?.(device_id, {
-        reason: readyReason,
-        isReconnect: readyReason !== 'init',
-      });
+      callbacks.onReady?.(device_id);
     });
 
-    addInstanceListener(instance, generation, 'not_ready', () => {
+    player.addListener('not_ready', () => {
       deviceId = null;
       cancelPendingAdvance();
       callbacks.onNotReady?.();
     });
 
-    addInstanceListener(instance, generation, 'autoplay_failed', () => {
+    player.addListener('autoplay_failed', () => {
       if (blockedByKillSwitch || userPaused) return;
       callbacks.onAutoplayFailed?.();
     });
 
-    addInstanceListener(instance, generation, 'player_state_changed', (state) => {
+    player.addListener('player_state_changed', (state) => {
       if (!state) {
         const prev = lastPlayingTrack;
         lastState = null;
@@ -359,7 +246,7 @@ export function createPlayerController(config, callbacks = {}) {
           lastAdvancedFromUri !== prev.uri &&
           hasLikelyEnded(prev, null, Date.now())
         ) {
-          scheduleAutoAdvance(prev, null, generation);
+          scheduleAutoAdvance(prev, null);
         }
         callbacks.onStateChange?.(null);
         return;
@@ -372,7 +259,7 @@ export function createPlayerController(config, callbacks = {}) {
         blockedByKillSwitch = true;
         lastPlayingTrack = null;
         lastState = { ...state, paused: true, blocked: true };
-        Promise.resolve(instance.pause()).catch(() => {});
+        Promise.resolve(player.pause()).catch(() => {});
         callbacks.onBlocked?.(verdict.reason);
         callbacks.onStateChange?.(lastState);
         return;
@@ -434,7 +321,7 @@ export function createPlayerController(config, callbacks = {}) {
           lastAdvancedFromUri !== currentTrack.uri &&
           hasLikelyEnded(lastPlayingTrack, state, Number(state.timestamp || Date.now()))
         ) {
-          scheduleAutoAdvance(lastPlayingTrack, state, generation);
+          scheduleAutoAdvance(lastPlayingTrack, state);
         }
         return;
       }
@@ -442,7 +329,7 @@ export function createPlayerController(config, callbacks = {}) {
       // SDK transitioned to an allowed next track while playing, but left it paused at 0
       // (e.g. iOS Safari autoplay pause on track switch). Attempt a single resume.
       if (attemptedResumeUri !== currentTrack.uri) {
-        scheduleAutoResume(currentTrack.uri, generation);
+        scheduleAutoResume(currentTrack.uri);
       }
     });
 
@@ -452,159 +339,21 @@ export function createPlayerController(config, callbacks = {}) {
       'account_error',
       'playback_error',
     ]) {
-      addInstanceListener(instance, generation, errEvent, ({ message }) => {
-        const msg = `${errEvent}: ${message}`;
-        if (errEvent !== 'playback_error' && pendingReady && pendingReady.generation === generation) {
-          teardownPlayer({ cancelError: new Error(msg) });
-          return;
-        }
-        callbacks.onError?.(msg);
+      player.addListener(errEvent, ({ message }) => {
+        callbacks.onError?.(`${errEvent}: ${message}`);
       });
     }
 
-    return { instance, generation };
-  }
-
-  async function init() {
-    const Spotify = await loadSdk(config.sdkUrl);
-    initialized = true;
-    const { instance, generation } = createPlayerInstance(Spotify, 'init');
-
-    const connected = await instance.connect();
-    if (generation !== playerGeneration || instance !== player) return;
+    const connected = await player.connect();
     if (!connected) {
       callbacks.onError?.('Could not connect the Spotify Web Playback SDK player.');
     }
   }
 
-  function reconnect({ timeoutMs, activate = false, reason = 'reconnect' } = {}) {
-    if (inFlightReconnect) {
-      if (activate && player) {
-        activateElement();
-      }
-      return inFlightReconnect;
-    }
-
-    const effectiveTimeout =
-      typeof timeoutMs === 'number'
-        ? timeoutMs
-        : typeof callbacks.readyTimeoutMs === 'number'
-          ? callbacks.readyTimeoutMs
-          : DEFAULT_READY_TIMEOUT_MS;
-
-    const startOnSdk = (Spotify) => {
-      initialized = true;
-      const { instance, generation } = createPlayerInstance(Spotify, reason);
-      // When invoked inside a user gesture and the SDK is already loaded, activate the newly
-      // created player synchronously before awaiting connect()/ready (required on iOS Safari).
-      if (activate) {
-        activateElement();
-      }
-
-      const readyPromise = new Promise((resolve, reject) => {
-        const timerId = setTimeout(() => {
-          if (pendingReady && pendingReady.generation === generation) {
-            const timeoutErr = new Error('Timed out waiting for Spotify player to reconnect.');
-            teardownPlayer({ cancelError: timeoutErr });
-          }
-        }, effectiveTimeout);
-
-        pendingReady = { timerId, resolve, reject, generation };
-      });
-
-      let connectPromise;
-      try {
-        connectPromise = Promise.resolve(instance.connect());
-      } catch (err) {
-        const connectErr = err instanceof Error ? err : new Error(String(err));
-        teardownPlayer({ cancelError: connectErr });
-        return readyPromise;
-      }
-
-      connectPromise.then(
-        (connected) => {
-          if (generation !== playerGeneration) return;
-          if (!connected && pendingReady && pendingReady.generation === generation) {
-            teardownPlayer({
-              cancelError: new Error('Could not connect the Spotify Web Playback SDK player.'),
-            });
-          }
-        },
-        (err) => {
-          if (generation !== playerGeneration) return;
-          if (pendingReady && pendingReady.generation === generation) {
-            const connectErr = err instanceof Error ? err : new Error(String(err));
-            teardownPlayer({ cancelError: connectErr });
-          }
-        },
-      );
-
-      return readyPromise;
-    };
-
-    const loadedSdk = getLoadedSdk();
-    const rawPromise = loadedSdk
-      ? startOnSdk(loadedSdk)
-      : loadSdk(config.sdkUrl).then((Spotify) => startOnSdk(Spotify));
-
-    const tracked = rawPromise.finally(() => {
-      if (inFlightReconnect === tracked) {
-        inFlightReconnect = null;
-      }
-    });
-    inFlightReconnect = tracked;
-    return tracked;
-  }
-
-  function getCurrentState(timeoutMs = DEFAULT_STATE_CHECK_TIMEOUT_MS) {
-    if (!player) return Promise.resolve(null);
-    if (typeof player.getCurrentState !== 'function') {
-      return Promise.resolve(lastState);
-    }
-    const instance = player;
-    const generation = playerGeneration;
-    return new Promise((resolve) => {
-      let settled = false;
-      const finish = (value) => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timerId);
-        resolve(value);
-      };
-      const timerId = setTimeout(() => finish(null), timeoutMs);
-      Promise.resolve()
-        .then(() => instance.getCurrentState())
-        .then(
-          (state) => finish(generation === playerGeneration ? state : null),
-          () => finish(null),
-        );
-    });
-  }
-
   return {
     init,
-    reconnect,
     getDeviceId() {
       return deviceId;
-    },
-    getLastState() {
-      return lastState;
-    },
-    getCurrentState,
-    hasLiveState() {
-      return Boolean(player && lastState && !lastState.blocked);
-    },
-    isActivelyPlaying() {
-      return Boolean(player && lastState && !lastState.paused && !lastState.blocked);
-    },
-    isInitialized() {
-      return initialized;
-    },
-    isReconnecting() {
-      return Boolean(inFlightReconnect);
-    },
-    isActivated() {
-      return Boolean(player && playerActivated);
     },
     activateElement,
     notePlaybackRequest() {
@@ -714,287 +463,18 @@ export function createPlayerController(config, callbacks = {}) {
       return player ? player.seek(clampedPos) : Promise.resolve();
     },
     disconnect() {
-      initialized = false;
-      inFlightReconnect = null;
+      cancelPendingAdvance();
+      lastState = null;
+      lastPlayingTrack = null;
       userPaused = false;
       blockedByKillSwitch = false;
-      teardownPlayer({ cancelError: new Error('Player disconnected.') });
+      lastAdvancedFromUri = null;
+      attemptedResumeUri = null;
+      if (player) {
+        player.disconnect();
+        player = null;
+      }
+      deviceId = null;
     },
-  };
-}
-
-export function createDeviceRecoveryCoordinator({
-  playerCtrl,
-  getDevices,
-  transferPlayback,
-  onStatusChange,
-}) {
-  let lastTransferredDeviceId = null;
-  let inFlightTransfer = null;
-  let inFlightRecovery = null;
-  let inFlightResumeCheck = null;
-  let disposed = false;
-
-  async function ensureTransferred(deviceId, { play = false, allowReconnect = false } = {}) {
-    if (!deviceId || disposed) return deviceId;
-    if (!play && lastTransferredDeviceId === deviceId) {
-      return deviceId;
-    }
-    if (!play && inFlightTransfer && inFlightTransfer.deviceId === deviceId) {
-      return inFlightTransfer.promise;
-    }
-
-    const run = async () => {
-      try {
-        await transferPlayback(deviceId, { play });
-        if (!disposed && playerCtrl.getDeviceId() === deviceId) {
-          lastTransferredDeviceId = deviceId;
-        }
-        return deviceId;
-      } catch (err) {
-        if (lastTransferredDeviceId === deviceId) {
-          lastTransferredDeviceId = null;
-        }
-        if (allowReconnect && isDeviceNotFoundError(err) && !disposed) {
-          const nextDeviceId = await recoverDevice(deviceId, {
-            activate: false,
-            transfer: false,
-            reason: 'recovery',
-          });
-          await transferPlayback(nextDeviceId, { play });
-          if (!disposed && playerCtrl.getDeviceId() === nextDeviceId) {
-            lastTransferredDeviceId = nextDeviceId;
-          }
-          return nextDeviceId;
-        }
-        throw err;
-      }
-    };
-
-    const promise = run();
-    if (!play) {
-      const entry = { deviceId, promise };
-      inFlightTransfer = entry;
-      const clear = () => {
-        if (inFlightTransfer === entry) {
-          inFlightTransfer = null;
-        }
-      };
-      promise.then(clear, clear);
-    }
-    return promise;
-  }
-
-  function recoverDevice(staleDeviceId = null, { activate = false, transfer = true, reason = 'recovery' } = {}) {
-    if (disposed) {
-      return Promise.reject(new Error('Player disconnected.'));
-    }
-
-    const currentId = playerCtrl.getDeviceId();
-    if (staleDeviceId && currentId && currentId !== staleDeviceId && !playerCtrl.isReconnecting()) {
-      if (!transfer) {
-        return Promise.resolve(currentId);
-      }
-      return ensureTransferred(currentId, { play: false, allowReconnect: false })
-        .catch((err) => {
-          if (!isDeviceNotFoundError(err)) throw err;
-        })
-        .then(() => currentId);
-    }
-
-    if (inFlightRecovery) {
-      if (activate) {
-        playerCtrl.activateElement();
-      }
-      if (transfer && !inFlightRecovery.willTransfer) {
-        // A silent resume reconnect is already in flight; piggyback on it and transfer once ready.
-        return inFlightRecovery.promise.then(async (newDeviceId) => {
-          if (disposed) throw new Error('Player disconnected.');
-          try {
-            await ensureTransferred(newDeviceId, { play: false, allowReconnect: false });
-          } catch (err) {
-            if (!isDeviceNotFoundError(err)) throw err;
-          }
-          return newDeviceId;
-        });
-      }
-      return inFlightRecovery.promise;
-    }
-
-    onStatusChange?.('Reconnecting player...', false);
-    const run = async () => {
-      try {
-        const newDeviceId = await playerCtrl.reconnect({ activate, reason });
-        if (disposed) {
-          throw new Error('Player disconnected.');
-        }
-        lastTransferredDeviceId = null;
-        if (transfer) {
-          try {
-            await ensureTransferred(newDeviceId, { play: false, allowReconnect: false });
-          } catch (err) {
-            if (!isDeviceNotFoundError(err)) {
-              throw err;
-            }
-          }
-        }
-        onStatusChange?.('Player ready', false);
-        return newDeviceId;
-      } catch (err) {
-        if (!disposed) {
-          onStatusChange?.(err?.message || 'Player offline', true);
-        }
-        throw err;
-      }
-    };
-
-    const promise = run();
-    const entry = { promise, willTransfer: transfer };
-    inFlightRecovery = entry;
-    const clear = () => {
-      if (inFlightRecovery === entry) {
-        inFlightRecovery = null;
-      }
-    };
-    promise.then(clear, clear);
-    return promise;
-  }
-
-  async function ensureDevice({ activate = false, transfer = false } = {}) {
-    if (disposed) throw new Error('Player disconnected.');
-    if (activate) {
-      playerCtrl.activateElement();
-    }
-    const existingId = playerCtrl.getDeviceId();
-    if (existingId && !playerCtrl.isReconnecting() && !inFlightRecovery) {
-      if (transfer) {
-        await ensureTransferred(existingId, { play: false, allowReconnect: false });
-      }
-      return existingId;
-    }
-    return recoverDevice(null, { activate, transfer, reason: 'recovery' });
-  }
-
-  async function executeWithDeviceRecovery(
-    commandFn,
-    { activate = false, requireTransferOnRecovery = true } = {},
-  ) {
-    if (disposed) throw new Error('Player disconnected.');
-    if (activate) {
-      playerCtrl.activateElement();
-    }
-
-    let deviceId = playerCtrl.getDeviceId();
-    if (!deviceId || playerCtrl.isReconnecting() || inFlightRecovery) {
-      deviceId = await recoverDevice(null, {
-        activate,
-        transfer: requireTransferOnRecovery,
-        reason: 'recovery',
-      });
-      return commandFn(deviceId, { isRetry: false, reconnected: true });
-    }
-
-    try {
-      return await commandFn(deviceId, { isRetry: false, reconnected: false });
-    } catch (err) {
-      if (!isDeviceNotFoundError(err) || disposed) {
-        throw err;
-      }
-      const newDeviceId = await recoverDevice(deviceId, {
-        activate: false,
-        transfer: requireTransferOnRecovery,
-        reason: 'recovery',
-      });
-      return commandFn(newDeviceId, { isRetry: true, reconnected: true });
-    }
-  }
-
-  function checkConnectionOnResume() {
-    if (disposed || !playerCtrl.isInitialized()) {
-      return Promise.resolve({ action: 'none', reason: 'not-initialized' });
-    }
-    if (typeof document !== 'undefined' && document.hidden) {
-      return Promise.resolve({ action: 'none', reason: 'hidden' });
-    }
-    if (inFlightRecovery || playerCtrl.isReconnecting()) {
-      return Promise.resolve({ action: 'none', reason: 'recovery-in-flight' });
-    }
-    if (inFlightResumeCheck) {
-      return inFlightResumeCheck;
-    }
-
-    const run = async () => {
-      try {
-        const sdkState = await playerCtrl.getCurrentState();
-        if (disposed) return { action: 'none', reason: 'disposed' };
-        const effectiveState = sdkState ?? playerCtrl.getLastState();
-        if (effectiveState && !effectiveState.paused && !effectiveState.blocked) {
-          return { action: 'none', reason: 'local-playing' };
-        }
-
-        const deviceId = playerCtrl.getDeviceId();
-        if (!deviceId) {
-          await recoverDevice(null, { activate: false, transfer: false, reason: 'resume' });
-          return { action: 'reconnected', reason: 'no-device-id' };
-        }
-
-        if (typeof getDevices !== 'function') {
-          return { action: 'none', reason: 'no-devices-check' };
-        }
-
-        let devicesRes;
-        try {
-          devicesRes = await getDevices();
-        } catch {
-          return { action: 'none', reason: 'devices-check-failed' };
-        }
-        if (disposed) return { action: 'none', reason: 'disposed' };
-        if (!Array.isArray(devicesRes?.devices)) {
-          return { action: 'none', reason: 'invalid-devices-response' };
-        }
-
-        const stillRegistered = devicesRes.devices.some((d) => d && d.id === deviceId);
-        if (stillRegistered) {
-          return { action: 'none', reason: 'device-present' };
-        }
-
-        // Re-check before tearing down: never interrupt playback that started while checking.
-        if (playerCtrl.isActivelyPlaying()) {
-          return { action: 'none', reason: 'local-playing' };
-        }
-
-        await recoverDevice(deviceId, { activate: false, transfer: false, reason: 'resume' });
-        return { action: 'reconnected', reason: 'device-missing' };
-      } catch (err) {
-        return { action: 'failed', error: err };
-      }
-    };
-
-    const promise = run().finally(() => {
-      if (inFlightResumeCheck === promise) {
-        inFlightResumeCheck = null;
-      }
-    });
-    inFlightResumeCheck = promise;
-    return promise;
-  }
-
-  return {
-    markNotReady() {
-      lastTransferredDeviceId = null;
-      inFlightTransfer = null;
-    },
-    dispose() {
-      disposed = true;
-      lastTransferredDeviceId = null;
-      inFlightTransfer = null;
-      inFlightRecovery = null;
-      inFlightResumeCheck = null;
-    },
-    ensureTransferred,
-    recoverDevice,
-    ensureDevice,
-    executeWithDeviceRecovery,
-    checkConnectionOnResume,
   };
 }
