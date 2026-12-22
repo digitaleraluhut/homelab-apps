@@ -100,7 +100,17 @@ http {
     # index.html broke after an update (Safari, 2026-12-21). ETags keep the checks cheap.
     add_header Cache-Control "no-cache" always;
     location = /healthz { access_log off; default_type text/plain; return 200 "ok\\n"; }
-    location = /config.json { add_header Cache-Control "no-store" always; try_files $uri =404; }
+    location = /config.json {
+      add_header X-Content-Type-Options nosniff always;
+      add_header Referrer-Policy strict-origin-when-cross-origin always;
+      add_header X-Frame-Options DENY always;
+      add_header Content-Security-Policy "${CSP}" always;
+      add_header Cache-Control "no-store" always;
+      try_files $uri =404;
+    }
+    # Missing static assets must return 404 instead of falling back to index.html.
+    location ~* \\.(?:js|mjs|css|json|map|svg|png|jpe?g|gif|webp|ico|woff2?|ttf|webmanifest)$ { try_files $uri =404; }
+    # Unknown navigation paths (including deep links or .html paths) serve the SPA shell with 200.
     location / { try_files $uri /index.html; }
   }
 }

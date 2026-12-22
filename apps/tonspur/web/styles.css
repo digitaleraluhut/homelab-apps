@@ -415,6 +415,7 @@ body.modal-open .notices .notice {
   grid-template-columns: minmax(180px, 1fr) minmax(240px, 1.4fr) minmax(160px, 1fr);
   gap: 1rem;
   align-items: center;
+  cursor: pointer;
 }
 
 .now-playing {
@@ -496,12 +497,16 @@ body.modal-open .notices .notice {
   display: flex;
   align-items: center;
   gap: 0.5rem;
+  padding: 0.45rem 0;
+  margin: -0.25rem 0;
   font-size: 0.78rem;
   color: var(--muted);
+  cursor: default;
 }
 
 .progress-row input {
   flex: 1;
+  cursor: pointer;
 }
 
 .player-extra {
@@ -648,6 +653,7 @@ body.modal-open .notices .notice {
 .np-add-btn:focus-visible,
 .np-ctrl-btn:focus-visible,
 .np-play-btn:focus-visible,
+.np-meta-btn:focus-visible,
 .np-album:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 2px;
@@ -668,8 +674,8 @@ body.modal-open .notices .notice {
 }
 
 .np-art-wrap {
-  width: min(100%, max(180px, calc(100vh - 340px)), 420px);
-  width: min(100%, max(180px, calc(100dvh - 340px)), 420px);
+  width: min(100%, max(180px, calc(100vh - 380px)), 420px);
+  width: min(100%, max(180px, calc(100dvh - 380px)), 420px);
   aspect-ratio: 1 / 1;
   margin: auto;
   border-radius: 10px;
@@ -704,7 +710,7 @@ body.modal-open .notices .notice {
 
 .np-meta-row {
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   justify-content: space-between;
   gap: 0.75rem;
 }
@@ -712,6 +718,9 @@ body.modal-open .notices .notice {
 .np-meta {
   flex: 1;
   min-width: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
 }
 
 .np-add-btn {
@@ -749,23 +758,112 @@ body.modal-open .notices .notice {
 }
 
 .np-subtitle {
-  margin-top: 0.3rem;
-  font-size: 1rem;
+  margin-top: 0.65rem;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+  max-width: 100%;
+  font-size: 0.96rem;
   line-height: 1.3;
-  color: rgba(243, 243, 243, 0.78);
+  color: rgba(243, 243, 243, 0.88);
   overflow-wrap: anywhere;
 }
 
-.np-album {
-  margin-top: 0.35rem;
-  font-size: 0.88rem;
-  color: var(--muted);
-  text-align: left;
+.np-subtitle:empty {
+  display: none;
+}
+
+.np-subtitle-text {
+  color: rgba(243, 243, 243, 0.78);
+}
+
+.np-meta-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  min-width: 44px;
+  min-height: 44px;
   max-width: 100%;
+  padding: 0.5rem 0.85rem;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  background: rgba(255, 255, 255, 0.09);
+  color: rgba(243, 243, 243, 0.94);
+  font: inherit;
+  font-weight: 500;
+  text-align: left;
+  text-decoration: none;
+  cursor: pointer;
+}
+
+.np-meta-btn:hover {
+  background: rgba(255, 255, 255, 0.16);
+  border-color: rgba(255, 255, 255, 0.3);
+  color: #ffffff;
+  text-decoration: none;
+}
+
+.np-meta-label {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  display: inline-block;
+  min-width: 0;
+}
+
+.np-meta-chevron {
+  width: 16px;
+  height: 16px;
+  flex-shrink: 0;
+  opacity: 0.68;
+  display: block;
+}
+
+.np-album {
+  margin-top: 0.8rem;
+  font-size: 0.88rem;
+  font-weight: 400;
+  color: rgba(243, 243, 243, 0.8);
+  background: rgba(255, 255, 255, 0.06);
+  border-color: rgba(255, 255, 255, 0.13);
+}
+
+.artist-header {
+  display: flex;
+  align-items: center;
+  gap: 1rem;
+  margin-bottom: 1.25rem;
+}
+
+.artist-avatar {
+  width: 84px;
+  height: 84px;
+  border-radius: 50%;
+  object-fit: cover;
+  background: #0b0b0b;
+  flex-shrink: 0;
+}
+
+.artist-header-meta {
+  min-width: 0;
+}
+
+.artist-header-label {
+  font-size: 0.78rem;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--muted);
+}
+
+.artist-header-name {
+  margin: 0.15rem 0 0;
+  font-size: 1.35rem;
+  font-weight: 700;
+  overflow-wrap: anywhere;
+}
+
+.artist-load-more {
+  margin-top: 1rem;
 }
 
 .np-progress {
@@ -1132,13 +1230,15 @@ body.modal-open .notices .notice {
   .progress-row {
     grid-area: progress;
     gap: 0.4rem;
+    padding: 0.55rem 0;
+    margin: -0.2rem 0;
     font-size: 0.7rem;
     line-height: 1;
   }
 
   #seek-slider {
     height: 4px;
-    margin: 5px 0;
+    margin: 0;
   }
 
   .player-extra {

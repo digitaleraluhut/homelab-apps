@@ -2459,4 +2459,318 @@ describe('tonspur browser contract tests', () => {
       await context.close();
     }
   });
+
+  it('opens fullscreen Now Playing by tapping anywhere on the mini-player bar except buttons, links, and slider/scrubbing zone, with accessible keyboard trigger and no nested buttons', async (ctx) => {
+    if (!browser) {
+      ctx.skip();
+      return;
+    }
+
+    for (const vp of [
+      { width: 1280, height: 800, label: 'desktop' },
+      { width: 390, height: 844, label: 'mobile' },
+    ]) {
+      const context = await browser.newContext({ viewport: { width: vp.width, height: vp.height } });
+      const page = await context.newPage();
+      try {
+        await signIn(page);
+        await page.evaluate((baseUrl) => {
+          (window as any).__fakeSpotifyPlayer.emit('player_state_changed', {
+            paused: false,
+            position: 45_000,
+            duration: 215_000,
+            track_window: {
+              current_track: {
+                id: 'track-1',
+                uri: 'spotify:track:track-1',
+                type: 'track',
+                media_type: 'audio',
+                name: 'Midnight Signal',
+                artists: [{ id: 'artist-1', uri: 'spotify:artist:artist-1', name: 'The Oscillators' }],
+                album: {
+                  name: 'Test Patterns',
+                  uri: 'spotify:album:album-1',
+                  images: [{ url: `${baseUrl}/art/album-1-640.svg`, width: 640, height: 640 }],
+                },
+              },
+            },
+          });
+        }, fake.baseUrl);
+
+        const dialog = page.locator('#now-playing-dialog');
+
+        // No nested buttons anywhere in the mini-player bar; trigger has valid ARIA.
+        expect(await page.locator('#player-bar button button').count()).toBe(0);
+        expect(await page.getAttribute('#now-playing-trigger', 'aria-haspopup')).toBe('dialog');
+        expect(await page.getAttribute('#now-playing-trigger', 'aria-expanded')).toBe('false');
+
+        // Keyboard Enter on trigger opens dialog, Escape restores focus.
+        await page.locator('#now-playing-trigger').focus();
+        await page.keyboard.press('Enter');
+        await dialog.waitFor({ state: 'visible' });
+        expect(await page.getAttribute('#now-playing-trigger', 'aria-expanded')).toBe('true');
+        await page.keyboard.press('Escape');
+        await dialog.waitFor({ state: 'hidden' });
+        expect(await page.evaluate(() => document.activeElement?.id)).toBe('now-playing-trigger');
+
+        // Clicking empty / non-control areas of the mini-player bar opens the fullscreen view.
+        if (vp.label === 'desktop') {
+          await page.click('#device-status');
+          await dialog.waitFor({ state: 'visible' });
+          await page.click('#np-close-btn');
+          await dialog.waitFor({ state: 'hidden' });
+        } else {
+          // On mobile, click in the top padding / empty right edge of the mini-player bar (away from slider/buttons).
+          const barBox = (await page.locator('#player-bar').boundingBox())!;
+          const nowBox = (await page.locator('#now-playing').boundingBox())!;
+          await page.mouse.click(nowBox.x + nowBox.width - 4, barBox.y + 4);
+          await dialog.waitFor({ state: 'visible' });
+          await page.click('#np-close-btn');
+          await dialog.waitFor({ state: 'hidden' });
+        }
+
+        // Buttons and album link must NOT open fullscreen.
+        await page.click('#prev-btn');
+        await page.click('#play-pause-btn');
+        await page.click('#next-btn');
+        if (vp.label === 'desktop') {
+          await page.click('#now-album');
+        }
+        expect(await dialog.isVisible()).toBe(false);
+
+        // Clicking slider, time labels, and generous margin around slider must NOT open fullscreen.
+        await page.click('#time-pos');
+        await page.click('#time-dur');
+        await page.click('#seek-slider');
+        const sliderBox = (await page.locator('#seek-slider').boundingBox())!;
+        await page.mouse.click(sliderBox.x + sliderBox.width / 2, sliderBox.y - 8);
+        await page.mouse.click(sliderBox.x + sliderBox.width / 2, sliderBox.y + sliderBox.height + 8);
+        expect(await dialog.isVisible()).toBe(false);
+
+        // Scrubbing the slider and dragging pointer UP onto the bar before releasing must NEVER open fullscreen.
+        const barBox = (await page.locator('#player-bar').boundingBox())!;
+        await page.mouse.move(sliderBox.x + sliderBox.width * 0.25, sliderBox.y + sliderBox.height / 2);
+        await page.mouse.down();
+        await page.mouse.move(sliderBox.x + sliderBox.width * 0.6, barBox.y + 6, { steps: 4 });
+        await page.mouse.up();
+        expect(await dialog.isVisible()).toBe(false);
+      } finally {
+        await context.close();
+      }
+    }
+  });
+
+  it('navigates from fullscreen Now Playing to individual artists (multi-artist), spaces >= 44px non-underlined targets, enforces 2026 limit <= 10, and supports Back navigation', async (ctx) => {
+    if (!browser) {
+      ctx.skip();
+      return;
+    }
+
+    const context = await browser.newContext({ viewport: { width: 390, height: 844 } });
+    const page = await context.newPage();
+    try {
+      await signIn(page);
+
+      // Emit a track with two artists (using SDK uri format spotify:artist:<id>).
+      await page.evaluate((baseUrl) => {
+        (window as any).__fakeSpotifyPlayer.emit('player_state_changed', {
+          paused: false,
+          position: 45_000,
+          duration: 215_000,
+          track_window: {
+            current_track: {
+              id: 'track-1',
+              uri: 'spotify:track:track-1',
+              type: 'track',
+              media_type: 'audio',
+              name: 'Midnight Signal',
+              artists: [
+                { uri: 'spotify:artist:artist-1', name: 'The Oscillators' },
+                { uri: 'spotify:artist:artist-2', name: 'Pulse Ensemble' },
+              ],
+              album: {
+                name: 'Test Patterns',
+                uri: 'spotify:album:album-1',
+                images: [{ url: `${baseUrl}/art/album-1-640.svg`, width: 640, height: 640 }],
+              },
+            },
+          },
+        });
+      }, fake.baseUrl);
+
+      await page.click('#now-playing-trigger');
+      const dialog = page.locator('#now-playing-dialog');
+      await dialog.waitFor({ state: 'visible' });
+
+      // Both artists are individual clickable buttons, neither artist nor album is underlined,
+      // both meet >= 44px touch target size, and artist/album targets are clearly separated.
+      const artist1Btn = page.locator('#np-subtitle button.np-artist-btn[data-artist-id="artist-1"]');
+      const artist2Btn = page.locator('#np-subtitle button.np-artist-btn[data-artist-id="artist-2"]');
+      const albumBtn = page.locator('#np-album');
+      await artist1Btn.waitFor({ state: 'visible' });
+      await artist2Btn.waitFor({ state: 'visible' });
+      await albumBtn.waitFor({ state: 'visible' });
+
+      const layoutMetrics = await page.evaluate(() => {
+        const a1 = document.querySelector('#np-subtitle button[data-artist-id="artist-1"]') as HTMLElement;
+        const a2 = document.querySelector('#np-subtitle button[data-artist-id="artist-2"]') as HTMLElement;
+        const alb = document.querySelector('#np-album') as HTMLElement;
+        const r1 = a1.getBoundingClientRect();
+        const r2 = a2.getBoundingClientRect();
+        const ra = alb.getBoundingClientRect();
+        return {
+          a1Decoration: getComputedStyle(a1).textDecorationLine,
+          a2Decoration: getComputedStyle(a2).textDecorationLine,
+          albumDecoration: getComputedStyle(alb).textDecorationLine,
+          a1Height: r1.height,
+          a1Width: r1.width,
+          a2Height: r2.height,
+          a2Width: r2.width,
+          albumHeight: ra.height,
+          albumWidth: ra.width,
+          gapToAlbum: ra.top - Math.max(r1.bottom, r2.bottom),
+          scrollWidth: document.documentElement.scrollWidth,
+          clientWidth: document.documentElement.clientWidth,
+        };
+      });
+      expect(layoutMetrics.a1Decoration).toBe('none');
+      expect(layoutMetrics.a2Decoration).toBe('none');
+      expect(layoutMetrics.albumDecoration).toBe('none');
+      expect(layoutMetrics.a1Height).toBeGreaterThanOrEqual(44);
+      expect(layoutMetrics.a1Width).toBeGreaterThanOrEqual(44);
+      expect(layoutMetrics.a2Height).toBeGreaterThanOrEqual(44);
+      expect(layoutMetrics.a2Width).toBeGreaterThanOrEqual(44);
+      expect(layoutMetrics.albumHeight).toBeGreaterThanOrEqual(44);
+      expect(layoutMetrics.albumWidth).toBeGreaterThanOrEqual(44);
+      expect(layoutMetrics.gapToAlbum).toBeGreaterThanOrEqual(10);
+      expect(layoutMetrics.scrollWidth).toBeLessThanOrEqual(layoutMetrics.clientWidth);
+
+      // Click second artist -> closes fullscreen view and opens minimal Artist view.
+      await artist2Btn.click();
+      await dialog.waitFor({ state: 'hidden' });
+      await page.waitForSelector('[data-testid="artist-header"]');
+      expect(await page.textContent('#detail-title')).toBe('Pulse Ensemble');
+      expect(await page.locator('[data-testid="artist-header"] img.artist-avatar').count()).toBe(1);
+      expect(await page.textContent('#detail-content')).toContain('Harmonic Suite');
+      expect(fake.artistRequests).toEqual(['artist-2']);
+      expect(fake.artistAlbumsRequests).toHaveLength(1);
+      expect(fake.artistAlbumsRequests[0]).toMatchObject({
+        artistId: 'artist-2',
+        includeGroups: 'album,single',
+      });
+      expect(fake.artistAlbumsRequests[0].limit).toBeLessThanOrEqual(10);
+      expect(await page.locator('a[href*="open.spotify.com"]').count()).toBe(0);
+      expect(await page.locator('video').count()).toBe(0);
+
+      // Back returns from Artist view to Search tab.
+      await page.click('#detail-back-btn');
+      await page.waitForSelector('#search-section:not([hidden])');
+
+      // Reload page to verify persisted track retains clickable artist IDs, then open Artist 1.
+      await page.reload();
+      await page.waitForSelector('#app-view:not([hidden])');
+      await page.click('#now-playing-trigger');
+      await dialog.waitFor({ state: 'visible' });
+      await artist1Btn.waitFor({ state: 'visible' });
+      await artist1Btn.click();
+      await dialog.waitFor({ state: 'hidden' });
+      await page.waitForSelector('[data-testid="artist-header"]');
+      expect(await page.textContent('#detail-title')).toBe('The Oscillators');
+      const artist1Content = (await page.textContent('#detail-content')) || '';
+      expect(artist1Content).toContain('Test Patterns');
+      expect(artist1Content).toContain('Carrier Wave');
+
+      // Open a single card from the Artist view -> Back returns to Artist view -> Back returns to Search.
+      const singleCard = page.locator('#detail-content .card', { hasText: 'Carrier Wave' });
+      await singleCard.locator('.card-open-trigger').click();
+      await page.waitForFunction(() => document.querySelector('#detail-title')?.textContent === 'Carrier Wave');
+      await page.waitForSelector('#detail-content .list-row');
+
+      await page.click('#detail-back-btn');
+      await page.waitForSelector('[data-testid="artist-header"]');
+      expect(await page.textContent('#detail-title')).toBe('The Oscillators');
+
+      await page.click('#detail-back-btn');
+      await page.waitForSelector('#search-section:not([hidden])');
+    } finally {
+      await context.close();
+    }
+  });
+
+  it('serves unknown navigation paths with 200, loads root-relative assets, normalizes URL to /, restores last track, preserves OAuth callback, and returns 404 for missing static assets', async (ctx) => {
+    if (!browser) {
+      ctx.skip();
+      return;
+    }
+
+    const context = await browser.newContext({ viewport: { width: 390, height: 844 } });
+    const page = await context.newPage();
+    try {
+      // 1. Real missing static assets return 404 (not index.html).
+      for (const missingAsset of ['/config.js', '/does-not-exist.js', '/missing.css', '/missing.json']) {
+        const res = await context.request.get(`${web.baseUrl}${missingAsset}`);
+        expect(res.status()).toBe(404);
+      }
+
+      // 2. Sign in and play/persist a track so we can verify restoration after deep-path navigation.
+      await signIn(page);
+      await page.evaluate((baseUrl) => {
+        (window as any).__fakeSpotifyPlayer.emit('player_state_changed', {
+          paused: false,
+          position: 62_000,
+          duration: 215_000,
+          context: { uri: 'spotify:album:album-1' },
+          track_window: {
+            current_track: {
+              id: 'track-1',
+              uri: 'spotify:track:track-1',
+              type: 'track',
+              media_type: 'audio',
+              name: 'Midnight Signal',
+              duration_ms: 215_000,
+              artists: [{ uri: 'spotify:artist:artist-1', name: 'The Oscillators' }],
+              album: {
+                name: 'Test Patterns',
+                uri: 'spotify:album:album-1',
+                images: [{ url: `${baseUrl}/art/album-1-640.svg`, width: 640, height: 640 }],
+              },
+            },
+          },
+        });
+      }, fake.baseUrl);
+      expect(await page.textContent('#now-title')).toBe('Midnight Signal');
+
+      // 3. Navigate to unknown deep paths (simulating iOS PWA lock-screen/deep-link navigation):
+      //    must return 200, load all app assets cleanly, normalize URL to '/', and restore the track.
+      for (const deepPath of ['/track/track-1', '/some/deep/unknown/path', '/embedded/index.html', '/callback']) {
+        const failedAssets: string[] = [];
+        const onResponse = (resp: any) => {
+          if (resp.url().startsWith(web.baseUrl) && resp.status() >= 400) {
+            failedAssets.push(`${resp.status()} ${resp.url()}`);
+          }
+        };
+        page.on('response', onResponse);
+        const navRes = await page.goto(`${web.baseUrl}${deepPath}`);
+        expect(navRes?.status()).toBe(200);
+        await page.waitForSelector('#app-view:not([hidden])');
+        await page.waitForFunction(() => window.location.pathname === '/');
+        await page.waitForFunction(
+          () => document.querySelector('#now-title')?.textContent === 'Midnight Signal',
+        );
+        page.off('response', onResponse);
+
+        expect(failedAssets).toEqual([]);
+        expect(await page.evaluate(() => window.location.pathname + window.location.search)).toBe('/');
+        expect(await page.locator('[data-testid="auth-error"]').count()).toBe(0);
+      }
+
+      // 4. OAuth callback with error/code params is NOT disrupted by URL normalization.
+      await page.goto(`${web.baseUrl}/callback?error=access_denied&state=test`);
+      await page.waitForSelector('[data-testid="auth-error"]');
+      expect(await page.textContent('[data-testid="auth-error"]')).toMatch(/cancelled or denied/i);
+      expect(await page.evaluate(() => window.location.pathname)).toBe('/');
+    } finally {
+      await context.close();
+    }
+  });
 });
