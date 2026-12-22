@@ -758,20 +758,79 @@ body.modal-open .notices .notice {
 }
 
 .np-subtitle {
-  margin-top: 0.65rem;
+  margin-top: calc(0.65rem - 5px);
+  margin-bottom: -5px;
+  margin-left: -5px;
+  padding: 5px 0 5px 5px;
   display: flex;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   align-items: center;
   gap: 0.5rem;
-  max-width: 100%;
+  width: calc(100% + 5px);
+  max-width: calc(100% + 5px);
+  overflow-x: auto;
+  overflow-y: hidden;
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior-x: contain;
+  touch-action: pan-x;
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+  scroll-padding-inline: 24px;
   font-size: 0.96rem;
   line-height: 1.3;
   color: rgba(243, 243, 243, 0.88);
-  overflow-wrap: anywhere;
+}
+
+.np-subtitle::-webkit-scrollbar {
+  display: none;
+  width: 0;
+  height: 0;
+}
+
+.np-subtitle[data-fade="right"] {
+  -webkit-mask-image: linear-gradient(to right, #000 0, #000 calc(100% - 20px), transparent 100%);
+  mask-image: linear-gradient(to right, #000 0, #000 calc(100% - 20px), transparent 100%);
+}
+
+.np-subtitle[data-fade="left"] {
+  -webkit-mask-image: linear-gradient(to right, transparent 0, #000 20px, #000 100%);
+  mask-image: linear-gradient(to right, transparent 0, #000 20px, #000 100%);
+}
+
+.np-subtitle[data-fade="both"] {
+  -webkit-mask-image: linear-gradient(
+    to right,
+    transparent 0,
+    #000 20px,
+    #000 calc(100% - 20px),
+    transparent 100%
+  );
+  mask-image: linear-gradient(
+    to right,
+    transparent 0,
+    #000 20px,
+    #000 calc(100% - 20px),
+    transparent 100%
+  );
 }
 
 .np-subtitle:empty {
   display: none;
+}
+
+.np-subtitle > * {
+  flex: 0 0 auto;
+  white-space: nowrap;
+}
+
+.np-subtitle > :last-child {
+  margin-right: 5px;
+}
+
+.np-subtitle .np-artist-btn {
+  max-width: none;
+  user-select: none;
+  -webkit-user-select: none;
 }
 
 .np-subtitle-text {
