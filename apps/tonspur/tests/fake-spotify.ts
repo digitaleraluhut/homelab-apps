@@ -33,13 +33,6 @@ export type FakeRefreshFailure =
   | 'invalid_grant'
   | { status: number; body?: unknown };
 
-export interface FakeExternalDevice {
-  id: string;
-  name: string;
-  is_active: boolean;
-  type?: string;
-}
-
 export interface FakeSpotifyServer {
   baseUrl: string;
   accountsBase: string;
@@ -47,9 +40,6 @@ export interface FakeSpotifyServer {
   sdkUrl: string;
   playRequests: PlayRecord[];
   transferRequests: Array<{ device_ids: string[]; play: boolean }>;
-  nextRequests: Array<{ deviceId: string | null }>;
-  previousRequests: Array<{ deviceId: string | null }>;
-  deviceListRequests: number;
   searchRequests: SearchRecord[];
   tokenExchanges: TokenExchangeRecord[];
   playlistMutations: PlaylistMutationRecord[];
@@ -57,9 +47,6 @@ export interface FakeSpotifyServer {
   forceNextUnauthorized: boolean;
   forceNextPlaylistForbidden: boolean;
   nextRefreshFailure: FakeRefreshFailure;
-  expiredDeviceIds: Set<string>;
-  alwaysDeviceNotFound: boolean;
-  externalActiveDevice: FakeExternalDevice | null;
   reset(): void;
   close(): Promise<void>;
 }
@@ -101,14 +88,10 @@ function sendJson(res: http.ServerResponse, status: number, body: unknown): void
 }
 
 const FAKE_SDK_SCRIPT = `(() => {
-  let deviceSeq = 1;
-  const players = (window.__fakeSpotifyPlayers = []);
   const log = (window.__fakeSpotifySdkLog = {
-    instancesCreated: 0,
     connects: 0,
     disconnects: 0,
     activates: 0,
-    activateCalls: [],
     pauses: 0,
     resumes: 0,
     toggles: 0,
@@ -122,10 +105,6 @@ const FAKE_SDK_SCRIPT = `(() => {
   class FakePlayer {
     constructor(options) {
       this.options = options;
-      this.instanceIndex = ++log.instancesCreated;
-      this.deviceId = null;
-      this.activated = false;
-      this.disconnected = false;
       log.playerOptions = {
         name: options?.name,
         volume: options?.volume,
@@ -133,7 +112,6 @@ const FAKE_SDK_SCRIPT = `(() => {
       };
       this._listeners = new Map();
       this._state = null;
-      players.push(this);
       window.__fakeSpotifyPlayer = this;
     }
 
@@ -152,25 +130,15 @@ const FAKE_SDK_SCRIPT = `(() => {
       return true;
     }
 
-    listenerCount() {
-      let count = 0;
-      for (const set of this._listeners.values()) count += set.size;
-      return count;
-    }
-
     emit(event, payload) {
       if (event === 'player_state_changed') this._state = payload;
-      for (const cb of [...(this._listeners.get(event) || [])]) {
+      for (const cb of this._listeners.get(event) || []) {
         cb(payload);
       }
     }
 
     async connect() {
       log.connects += 1;
-      const behavior = window.__fakeSpotifySdkBehavior || {};
-      if (behavior.failConnect) {
-        return false;
-      }
       await new Promise((resolve) => {
         if (typeof this.options?.getOAuthToken === 'function') {
           this.options.getOAuthToken(() => resolve());
@@ -178,27 +146,18 @@ const FAKE_SDK_SCRIPT = `(() => {
           resolve();
         }
       });
-      if (behavior.neverEmitReady || this.disconnected) {
-        return true;
-      }
-      const nextDeviceId = 'fake-device-' + deviceSeq++;
       setTimeout(() => {
-        if (this.disconnected) return;
-        this.deviceId = nextDeviceId;
-        this.emit('ready', { device_id: nextDeviceId });
+        this.emit('ready', { device_id: 'fake-device-1' });
       }, 0);
       return true;
     }
 
     disconnect() {
-      this.disconnected = true;
       log.disconnects += 1;
     }
 
     async activateElement() {
-      this.activated = true;
       log.activates += 1;
-      log.activateCalls.push({ instanceIndex: this.instanceIndex, deviceId: this.deviceId });
     }
 
     async pause() {
@@ -264,9 +223,6 @@ export async function startFakeSpotify(): Promise<FakeSpotifyServer> {
   const state = {
     playRequests: [] as PlayRecord[],
     transferRequests: [] as Array<{ device_ids: string[]; play: boolean }>,
-    nextRequests: [] as Array<{ deviceId: string | null }>,
-    previousRequests: [] as Array<{ deviceId: string | null }>,
-    deviceListRequests: 0,
     searchRequests: [] as SearchRecord[],
     tokenExchanges: [] as TokenExchangeRecord[],
     playlistMutations: [] as PlaylistMutationRecord[],
@@ -274,10 +230,6 @@ export async function startFakeSpotify(): Promise<FakeSpotifyServer> {
     forceNextUnauthorized: false,
     forceNextPlaylistForbidden: false,
     nextRefreshFailure: null as FakeRefreshFailure,
-    expiredDeviceIds: new Set<string>(),
-    alwaysDeviceNotFound: false,
-    externalActiveDevice: null as FakeExternalDevice | null,
-    registeredDevices: new Set<string>(),
   };
 
   interface StoredPlaylist {
@@ -893,49 +845,9 @@ export async function startFakeSpotify(): Promise<FakeSpotifyServer> {
         return;
       }
 
-      if (req.method === 'GET' && pathname === '/v1/me/player/devices') {
-        state.deviceListRequests += 1;
-        const devices: Array<Record<string, unknown>> = [];
-        for (const id of state.registeredDevices) {
-          if (state.expiredDeviceIds.has(id)) continue;
-          devices.push({
-            id,
-            is_active: !state.externalActiveDevice?.is_active,
-            is_private_session: false,
-            is_restricted: false,
-            name: 'Tonspur Web Player',
-            type: 'Computer',
-            volume_percent: 100,
-          });
-        }
-        if (state.externalActiveDevice) {
-          devices.push({
-            id: state.externalActiveDevice.id,
-            is_active: state.externalActiveDevice.is_active,
-            is_private_session: false,
-            is_restricted: false,
-            name: state.externalActiveDevice.name,
-            type: state.externalActiveDevice.type || 'Speaker',
-            volume_percent: 80,
-          });
-        }
-        sendJson(res, 200, { devices });
-        return;
-      }
-
       if (req.method === 'PUT' && pathname === '/v1/me/player') {
         const body = JSON.parse((await readBody(req)) || '{}');
         state.transferRequests.push(body);
-        const ids: string[] = Array.isArray(body.device_ids) ? body.device_ids : [];
-        if (state.alwaysDeviceNotFound || ids.some((id) => state.expiredDeviceIds.has(id))) {
-          sendJson(res, 404, {
-            error: { status: 404, message: 'Device not found', reason: 'NO_ACTIVE_DEVICE' },
-          });
-          return;
-        }
-        for (const id of ids) {
-          if (id) state.registeredDevices.add(id);
-        }
         res.writeHead(204, { 'Access-Control-Allow-Origin': '*' });
         res.end();
         return;
@@ -943,60 +855,11 @@ export async function startFakeSpotify(): Promise<FakeSpotifyServer> {
 
       if (req.method === 'PUT' && pathname === '/v1/me/player/play') {
         const body = JSON.parse((await readBody(req)) || '{}');
-        const deviceId = url.searchParams.get('device_id');
         state.playRequests.push({
-          deviceId,
+          deviceId: url.searchParams.get('device_id'),
           body,
           token,
         });
-        if (state.alwaysDeviceNotFound || (deviceId && state.expiredDeviceIds.has(deviceId))) {
-          sendJson(res, 404, {
-            error: { status: 404, message: 'Device not found', reason: 'NO_ACTIVE_DEVICE' },
-          });
-          return;
-        }
-        if (deviceId) state.registeredDevices.add(deviceId);
-        res.writeHead(204, { 'Access-Control-Allow-Origin': '*' });
-        res.end();
-        return;
-      }
-
-      if (req.method === 'POST' && pathname === '/v1/me/player/next') {
-        const deviceId = url.searchParams.get('device_id');
-        state.nextRequests.push({ deviceId });
-        if (state.alwaysDeviceNotFound || (deviceId && state.expiredDeviceIds.has(deviceId))) {
-          sendJson(res, 404, {
-            error: { status: 404, message: 'Device not found', reason: 'NO_ACTIVE_DEVICE' },
-          });
-          return;
-        }
-        res.writeHead(204, { 'Access-Control-Allow-Origin': '*' });
-        res.end();
-        return;
-      }
-
-      if (req.method === 'POST' && pathname === '/v1/me/player/previous') {
-        const deviceId = url.searchParams.get('device_id');
-        state.previousRequests.push({ deviceId });
-        if (state.alwaysDeviceNotFound || (deviceId && state.expiredDeviceIds.has(deviceId))) {
-          sendJson(res, 404, {
-            error: { status: 404, message: 'Device not found', reason: 'NO_ACTIVE_DEVICE' },
-          });
-          return;
-        }
-        res.writeHead(204, { 'Access-Control-Allow-Origin': '*' });
-        res.end();
-        return;
-      }
-
-      if (req.method === 'PUT' && pathname === '/v1/me/player/pause') {
-        const deviceId = url.searchParams.get('device_id');
-        if (state.alwaysDeviceNotFound || (deviceId && state.expiredDeviceIds.has(deviceId))) {
-          sendJson(res, 404, {
-            error: { status: 404, message: 'Device not found', reason: 'NO_ACTIVE_DEVICE' },
-          });
-          return;
-        }
         res.writeHead(204, { 'Access-Control-Allow-Origin': '*' });
         res.end();
         return;
@@ -1024,15 +887,6 @@ export async function startFakeSpotify(): Promise<FakeSpotifyServer> {
     },
     get transferRequests() {
       return state.transferRequests;
-    },
-    get nextRequests() {
-      return state.nextRequests;
-    },
-    get previousRequests() {
-      return state.previousRequests;
-    },
-    get deviceListRequests() {
-      return state.deviceListRequests;
     },
     get searchRequests() {
       return state.searchRequests;
@@ -1064,30 +918,12 @@ export async function startFakeSpotify(): Promise<FakeSpotifyServer> {
     set nextRefreshFailure(v: FakeRefreshFailure) {
       state.nextRefreshFailure = v;
     },
-    get expiredDeviceIds() {
-      return state.expiredDeviceIds;
-    },
-    get alwaysDeviceNotFound() {
-      return state.alwaysDeviceNotFound;
-    },
-    set alwaysDeviceNotFound(v: boolean) {
-      state.alwaysDeviceNotFound = v;
-    },
-    get externalActiveDevice() {
-      return state.externalActiveDevice;
-    },
-    set externalActiveDevice(v: FakeExternalDevice | null) {
-      state.externalActiveDevice = v;
-    },
     reset() {
       pendingCodes.clear();
       validAccessTokens.clear();
       validRefreshTokens.clear();
       state.playRequests = [];
       state.transferRequests = [];
-      state.nextRequests = [];
-      state.previousRequests = [];
-      state.deviceListRequests = 0;
       state.searchRequests = [];
       state.tokenExchanges = [];
       state.playlistMutations = [];
@@ -1095,10 +931,6 @@ export async function startFakeSpotify(): Promise<FakeSpotifyServer> {
       state.forceNextUnauthorized = false;
       state.forceNextPlaylistForbidden = false;
       state.nextRefreshFailure = null;
-      state.expiredDeviceIds.clear();
-      state.alwaysDeviceNotFound = false;
-      state.externalActiveDevice = null;
-      state.registeredDevices.clear();
       initPlaylistsStore();
     },
     close() {
