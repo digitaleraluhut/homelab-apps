@@ -14,6 +14,13 @@ export interface SearchRecord {
   limit: number | null;
 }
 
+export interface ArtistAlbumsRecord {
+  artistId: string;
+  includeGroups: string | null;
+  limit: number | null;
+  offset: number | null;
+}
+
 export interface TokenExchangeRecord {
   grantType: string;
   verifierVerified: boolean;
@@ -52,6 +59,8 @@ export interface FakeSpotifyServer {
   deviceListRequests: number;
   playbackStateRequests: number;
   searchRequests: SearchRecord[];
+  artistRequests: string[];
+  artistAlbumsRequests: ArtistAlbumsRecord[];
   tokenExchanges: TokenExchangeRecord[];
   playlistMutations: PlaylistMutationRecord[];
   refreshCount: number;
@@ -272,6 +281,8 @@ export async function startFakeSpotify(): Promise<FakeSpotifyServer> {
     deviceListRequests: 0,
     playbackStateRequests: 0,
     searchRequests: [] as SearchRecord[],
+    artistRequests: [] as string[],
+    artistAlbumsRequests: [] as ArtistAlbumsRecord[],
     tokenExchanges: [] as TokenExchangeRecord[],
     playlistMutations: [] as PlaylistMutationRecord[],
     refreshCount: 0,
@@ -379,14 +390,61 @@ export async function startFakeSpotify(): Promise<FakeSpotifyServer> {
       show: videoShow,
     };
 
+    const artist1 = {
+      id: 'artist-1',
+      uri: 'spotify:artist:artist-1',
+      type: 'artist',
+      name: 'The Oscillators',
+      images: img('artist-1'),
+      external_urls: { spotify: 'https://open.spotify.com/artist/artist-1' },
+    };
+
+    const artist2 = {
+      id: 'artist-2',
+      uri: 'spotify:artist:artist-2',
+      type: 'artist',
+      name: 'Pulse Ensemble',
+      images: img('artist-2'),
+      external_urls: { spotify: 'https://open.spotify.com/artist/artist-2' },
+    };
+
     const album = {
       id: 'album-1',
       uri: 'spotify:album:album-1',
       type: 'album',
+      album_type: 'album',
+      album_group: 'album',
+      release_date: '2026-02-01',
       name: 'Test Patterns',
-      artists: [{ id: 'artist-1', name: 'The Oscillators' }],
+      artists: [{ id: 'artist-1', uri: 'spotify:artist:artist-1', name: 'The Oscillators' }],
       images: img('album-1'),
       external_urls: { spotify: 'https://open.spotify.com/album/album-1' },
+    };
+
+    const single1 = {
+      id: 'single-1',
+      uri: 'spotify:album:single-1',
+      type: 'album',
+      album_type: 'single',
+      album_group: 'single',
+      release_date: '2026-06-15',
+      name: 'Carrier Wave',
+      artists: [{ id: 'artist-1', uri: 'spotify:artist:artist-1', name: 'The Oscillators' }],
+      images: img('single-1'),
+      external_urls: { spotify: 'https://open.spotify.com/album/single-1' },
+    };
+
+    const album2 = {
+      id: 'album-2',
+      uri: 'spotify:album:album-2',
+      type: 'album',
+      album_type: 'album',
+      album_group: 'album',
+      release_date: '2025-09-01',
+      name: 'Harmonic Suite',
+      artists: [{ id: 'artist-2', uri: 'spotify:artist:artist-2', name: 'Pulse Ensemble' }],
+      images: img('album-2'),
+      external_urls: { spotify: 'https://open.spotify.com/album/album-2' },
     };
 
     const track = {
@@ -461,7 +519,11 @@ export async function startFakeSpotify(): Promise<FakeSpotifyServer> {
       mixedShow,
       audioEpisode,
       videoEpisode,
+      artist1,
+      artist2,
       album,
+      single1,
+      album2,
       track,
       track2,
       playlistForbidden,
@@ -826,6 +888,79 @@ export async function startFakeSpotify(): Promise<FakeSpotifyServer> {
         return;
       }
 
+      if (req.method === 'GET' && pathname === '/v1/albums/single-1') {
+        sendJson(res, 200, f.single1);
+        return;
+      }
+
+      if (req.method === 'GET' && pathname === '/v1/albums/single-1/tracks') {
+        sendJson(res, 200, { items: [f.track] });
+        return;
+      }
+
+      if (req.method === 'GET' && pathname === '/v1/albums/album-2') {
+        sendJson(res, 200, f.album2);
+        return;
+      }
+
+      if (req.method === 'GET' && pathname === '/v1/albums/album-2/tracks') {
+        sendJson(res, 200, { items: [f.track2] });
+        return;
+      }
+
+      const artistAlbumsMatch = pathname.match(/^\/v1\/artists\/([^/]+)\/albums$/);
+      if (req.method === 'GET' && artistAlbumsMatch) {
+        const artistId = decodeURIComponent(artistAlbumsMatch[1]);
+        const limitRaw = url.searchParams.get('limit');
+        const offsetRaw = url.searchParams.get('offset');
+        const limit = limitRaw ? Number(limitRaw) : 5;
+        const offset = offsetRaw ? Number(offsetRaw) : 0;
+        const includeGroups = url.searchParams.get('include_groups');
+        state.artistAlbumsRequests.push({ artistId, includeGroups, limit, offset });
+        if (limit > 10) {
+          sendJson(res, 400, {
+            error: { status: 400, message: 'Artist albums limit exceeds 10 in Personal Tier' },
+          });
+          return;
+        }
+        const byArtist: Record<string, Array<Record<string, unknown>>> = {
+          'artist-1': [f.album, f.single1],
+          'artist-2': [f.album2],
+        };
+        const all = byArtist[artistId];
+        if (!all) {
+          sendJson(res, 404, { error: { status: 404, message: 'Artist not found' } });
+          return;
+        }
+        const pageItems = all.slice(offset, offset + limit);
+        const hasNext = offset + limit < all.length;
+        sendJson(res, 200, {
+          items: pageItems,
+          total: all.length,
+          limit,
+          offset,
+          next: hasNext ? `${baseUrl}/v1/artists/${artistId}/albums?offset=${offset + limit}&limit=${limit}` : null,
+        });
+        return;
+      }
+
+      const artistMatch = pathname.match(/^\/v1\/artists\/([^/]+)$/);
+      if (req.method === 'GET' && artistMatch) {
+        const artistId = decodeURIComponent(artistMatch[1]);
+        state.artistRequests.push(artistId);
+        const byId: Record<string, Record<string, unknown>> = {
+          'artist-1': f.artist1,
+          'artist-2': f.artist2,
+        };
+        const found = byId[artistId];
+        if (!found) {
+          sendJson(res, 404, { error: { status: 404, message: 'Artist not found' } });
+          return;
+        }
+        sendJson(res, 200, found);
+        return;
+      }
+
       const playlistItemsMatch = pathname.match(/^\/v1\/playlists\/([^/]+)\/items$/);
       if (playlistItemsMatch) {
         const plId = decodeURIComponent(playlistItemsMatch[1]);
@@ -1065,6 +1200,12 @@ export async function startFakeSpotify(): Promise<FakeSpotifyServer> {
     get searchRequests() {
       return state.searchRequests;
     },
+    get artistRequests() {
+      return state.artistRequests;
+    },
+    get artistAlbumsRequests() {
+      return state.artistAlbumsRequests;
+    },
     get tokenExchanges() {
       return state.tokenExchanges;
     },
@@ -1130,6 +1271,8 @@ export async function startFakeSpotify(): Promise<FakeSpotifyServer> {
       state.deviceListRequests = 0;
       state.playbackStateRequests = 0;
       state.searchRequests = [];
+      state.artistRequests = [];
+      state.artistAlbumsRequests = [];
       state.tokenExchanges = [];
       state.playlistMutations = [];
       state.refreshCount = 0;

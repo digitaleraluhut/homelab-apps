@@ -27,9 +27,12 @@ import {
 } from './player.js';
 import { createPlaylistManager } from './playlists.js';
 import {
+  ARTIST_ALBUMS_LIMIT,
   SpotifyApiError,
   getAlbum,
   getAlbumTracks,
+  getArtist,
+  getArtistAlbums,
   getDevices,
   getMe,
   getPlaybackState,
@@ -110,6 +113,9 @@ let autoplayBlocked = false;
 let pendingRecoveryPlay = null;
 let currentUser = null;
 let currentDetailPlaylistId = null;
+let detailRequestSeq = 0;
+let detailBackStack = [];
+let currentDetailOpener = null;
 let activeTab = 'search';
 let activeLibraryTab = 'tracks';
 let currentDurationMs = 0;
@@ -867,6 +873,39 @@ async function advanceAfterTrackEnd({ finishedTrack, state }) {
   }
 }
 
+function extractArtistId(artist) {
+  if (!artist || typeof artist !== 'object') return '';
+  if (typeof artist.id === 'string' && artist.id) return artist.id;
+  if (typeof artist.uri === 'string' && artist.uri.startsWith('spotify:artist:')) {
+    return artist.uri.slice('spotify:artist:'.length);
+  }
+  return '';
+}
+
+function createChevronRightSvg() {
+  const ns = 'http://www.w3.org/2000/svg';
+  const svg = document.createElementNS(ns, 'svg');
+  svg.setAttribute('class', 'np-meta-chevron');
+  svg.setAttribute('viewBox', '0 0 24 24');
+  svg.setAttribute('aria-hidden', 'true');
+  svg.setAttribute('focusable', 'false');
+  const path = document.createElementNS(ns, 'path');
+  path.setAttribute('fill', 'currentColor');
+  path.setAttribute(
+    'd',
+    'M9.29 6.71a1 1 0 0 0 0 1.41L13.17 12l-3.88 3.88a1 1 0 1 0 1.42 1.41l4.59-4.58a1 1 0 0 0 0-1.42l-4.59-4.58a1 1 0 0 0-1.42 0z',
+  );
+  svg.appendChild(path);
+  return svg;
+}
+
+function setNpMetaButtonContent(btn, label) {
+  const span = document.createElement('span');
+  span.className = 'np-meta-label';
+  span.textContent = label;
+  btn.replaceChildren(span, createChevronRightSvg());
+}
+
 function albumLink(album) {
   const btn = document.createElement('button');
   btn.type = 'button';
@@ -1132,7 +1171,14 @@ function renderCardGrid(items, { getSubtitle, onOpen, onPlay, getExtraAction }) 
   return grid;
 }
 
-function openDetailView(title) {
+function openDetailView(title, { pushBack = false, opener = null } = {}) {
+  detailRequestSeq += 1;
+  if (pushBack && !els.detailSection.hidden && currentDetailOpener) {
+    detailBackStack.push(currentDetailOpener);
+  } else if (!pushBack) {
+    detailBackStack = [];
+  }
+  currentDetailOpener = opener;
   currentDetailPlaylistId = null;
   document.getElementById('detail-playlist-delete')?.remove();
   els.searchSection.hidden = true;
@@ -1140,9 +1186,18 @@ function openDetailView(title) {
   els.detailSection.hidden = false;
   els.detailTitle.textContent = title;
   els.detailContent.replaceChildren();
+  return detailRequestSeq;
 }
 
-function closeDetailView() {
+function closeDetailView({ popBack = false } = {}) {
+  if (popBack && detailBackStack.length > 0) {
+    const previous = detailBackStack.pop();
+    previous?.();
+    return;
+  }
+  detailRequestSeq += 1;
+  detailBackStack = [];
+  currentDetailOpener = null;
   currentDetailPlaylistId = null;
   document.getElementById('detail-playlist-delete')?.remove();
   els.detailSection.hidden = true;
@@ -1150,13 +1205,122 @@ function closeDetailView() {
   els.librarySection.hidden = activeTab !== 'library';
 }
 
-async function openAlbumDetail(album) {
-  openDetailView(album.name);
+function formatAlbumReleaseSubtitle(album) {
+  const year = typeof album?.release_date === 'string' ? album.release_date.slice(0, 4) : '';
+  const rawType = album?.album_group || album?.album_type || '';
+  const typeLabel = rawType ? rawType.charAt(0).toUpperCase() + rawType.slice(1) : '';
+  return [year, typeLabel].filter(Boolean).join(' · ');
+}
+
+async function openArtistDetail(artist, { pushBack = false } = {}) {
+  const artistId = extractArtistId(artist);
+  if (!artistId) return;
+  const reqId = openDetailView(artist.name || 'Artist', {
+    pushBack,
+    opener: () => openArtistDetail({ id: artistId, name: artist.name }, { pushBack: false }),
+  });
+
+  try {
+    const [fullArtist, albumsData] = await Promise.all([
+      getArtist(config, artistId).catch(() => artist),
+      getArtistAlbums(config, artistId, { offset: 0, limit: ARTIST_ALBUMS_LIMIT }),
+    ]);
+    if (reqId !== detailRequestSeq) return;
+
+    const effectiveArtist = fullArtist || artist;
+    const artistName = effectiveArtist?.name || artist.name || 'Artist';
+    els.detailTitle.textContent = artistName;
+    currentDetailOpener = () => openArtistDetail({ id: artistId, name: artistName }, { pushBack: false });
+
+    const header = document.createElement('div');
+    header.className = 'artist-header';
+    header.dataset.testid = 'artist-header';
+    const avatarUrl = firstImageUrl(effectiveArtist?.images);
+    if (avatarUrl) {
+      header.appendChild(createArtImg(avatarUrl, artistName, 'artist-avatar'));
+    }
+    const headerMeta = document.createElement('div');
+    headerMeta.className = 'artist-header-meta';
+    const label = document.createElement('div');
+    label.className = 'artist-header-label';
+    label.textContent = 'Artist';
+    const heading = document.createElement('h3');
+    heading.className = 'artist-header-name';
+    heading.textContent = artistName;
+    headerMeta.append(label, heading);
+    header.appendChild(headerMeta);
+    els.detailContent.appendChild(header);
+
+    const filterAlbums = (items) =>
+      (Array.isArray(items) ? items : []).filter((a) => a && a.type === 'album' && a.id && a.uri);
+
+    const initialAlbums = filterAlbums(albumsData?.items);
+    if (initialAlbums.length === 0) {
+      const empty = document.createElement('p');
+      empty.className = 'empty-hint';
+      empty.textContent = 'No albums or singles found for this artist.';
+      els.detailContent.appendChild(empty);
+      return;
+    }
+
+    const cardOptions = {
+      getSubtitle: formatAlbumReleaseSubtitle,
+      onOpen: (a) => openAlbumDetail(a, { pushBack: true }),
+      onPlay: (a) => playPayload({ context_uri: a.uri }),
+    };
+    const grid = renderCardGrid(initialAlbums, cardOptions);
+    appendResultGroup(els.detailContent, 'Albums & Singles', grid);
+
+    let nextOffset = (Number(albumsData?.offset) || 0) + (Array.isArray(albumsData?.items) ? albumsData.items.length : 0);
+    if (albumsData?.next) {
+      const loadMoreBtn = document.createElement('button');
+      loadMoreBtn.type = 'button';
+      loadMoreBtn.className = 'btn btn-secondary artist-load-more';
+      loadMoreBtn.dataset.testid = 'artist-load-more';
+      loadMoreBtn.textContent = 'Load more';
+      loadMoreBtn.addEventListener('click', async () => {
+        loadMoreBtn.disabled = true;
+        try {
+          const more = await getArtistAlbums(config, artistId, {
+            offset: nextOffset,
+            limit: ARTIST_ALBUMS_LIMIT,
+          });
+          if (reqId !== detailRequestSeq) return;
+          const moreAlbums = filterAlbums(more?.items);
+          if (moreAlbums.length > 0) {
+            const moreGrid = renderCardGrid(moreAlbums, cardOptions);
+            grid.append(...moreGrid.childNodes);
+          }
+          nextOffset += Array.isArray(more?.items) ? more.items.length : 0;
+          if (!more?.next || moreAlbums.length === 0) {
+            loadMoreBtn.remove();
+          } else {
+            loadMoreBtn.disabled = false;
+          }
+        } catch (err) {
+          loadMoreBtn.disabled = false;
+          handleError(err);
+        }
+      });
+      els.detailContent.appendChild(loadMoreBtn);
+    }
+  } catch (err) {
+    if (reqId !== detailRequestSeq) return;
+    handleError(err);
+  }
+}
+
+async function openAlbumDetail(album, { pushBack = false } = {}) {
+  const reqId = openDetailView(album.name, {
+    pushBack,
+    opener: () => openAlbumDetail(album, { pushBack: false }),
+  });
   try {
     const [fullAlbum, tracksData] = await Promise.all([
       getAlbum(config, album.id),
       getAlbumTracks(config, album.id),
     ]);
+    if (reqId !== detailRequestSeq) return;
     const tracks = (tracksData?.items || []).map((t) => ({
       ...t,
       album: t.album || fullAlbum || album,
@@ -1169,18 +1333,23 @@ async function openAlbumDetail(album) {
       renderTrackList(tracks, album.uri, { hasMore: Boolean(tracksData?.next) }),
     );
   } catch (err) {
+    if (reqId !== detailRequestSeq) return;
     handleError(err);
   }
 }
 
-async function openPlaylistDetail(playlist) {
-  openDetailView(playlist.name);
+async function openPlaylistDetail(playlist, { pushBack = false } = {}) {
+  const reqId = openDetailView(playlist.name, {
+    pushBack,
+    opener: () => openPlaylistDetail(playlist, { pushBack: false }),
+  });
   currentDetailPlaylistId = playlist.id;
   try {
     const [fullPlaylist, itemsData] = await Promise.all([
       getPlaylist(config, playlist.id).catch(() => playlist),
       getPlaylistItems(config, playlist.id),
     ]);
+    if (reqId !== detailRequestSeq) return;
     const effectivePlaylist = fullPlaylist || playlist;
     const deleteBtn = playlistMgr.createDeletePlaylistButton(effectivePlaylist);
     if (deleteBtn && els.detailTitle.parentElement) {
@@ -1214,6 +1383,7 @@ async function openPlaylistDetail(playlist) {
       els.detailContent.appendChild(renderEpisodeList(episodes, playlistUri, queueOpts));
     }
   } catch (err) {
+    if (reqId !== detailRequestSeq) return;
     if (err instanceof SpotifyApiError && err.status === 403) {
       const msg = document.createElement('div');
       msg.className = 'notice';
@@ -1397,13 +1567,44 @@ function updateNowPlaying(state) {
   setNowPlayingAddableTrack(track);
 
   const titleText = track.name || 'Unknown';
-  const artists = (track.artists || []).map((a) => a.name).join(', ');
+  const rawArtists = Array.isArray(track.artists) ? track.artists.filter((a) => a && a.name) : [];
+  const artists = rawArtists.map((a) => a.name).join(', ');
   const subtitleText = artists || track.album?.name || '';
 
   els.nowTitle.textContent = titleText;
   els.nowSubtitle.textContent = subtitleText;
   els.npTitle.textContent = titleText;
-  els.npSubtitle.textContent = subtitleText;
+
+  els.npSubtitle.replaceChildren();
+  if (rawArtists.length > 0) {
+    for (const artist of rawArtists) {
+      const artistId = extractArtistId(artist);
+      if (artistId) {
+        const artistRef = { id: artistId, name: artist.name };
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'np-meta-btn np-artist-btn';
+        btn.dataset.artistId = artistId;
+        btn.setAttribute('aria-label', `Artist: ${artist.name}`);
+        setNpMetaButtonContent(btn, artist.name);
+        btn.addEventListener('click', () => {
+          closeNowPlayingView({ restoreFocus: false });
+          openArtistDetail(artistRef);
+        });
+        els.npSubtitle.appendChild(btn);
+      } else {
+        const span = document.createElement('span');
+        span.className = 'np-subtitle-text';
+        span.textContent = artist.name;
+        els.npSubtitle.appendChild(span);
+      }
+    }
+  } else if (subtitleText) {
+    const span = document.createElement('span');
+    span.className = 'np-subtitle-text';
+    span.textContent = subtitleText;
+    els.npSubtitle.appendChild(span);
+  }
 
   // Album of the current track, opened in the app; the SDK gives its uri (spotify:album:<id>).
   const albumId = track.album?.uri?.startsWith('spotify:album:') ? track.album.uri.slice(14) : '';
@@ -1413,7 +1614,8 @@ function updateNowPlaying(state) {
     els.nowAlbum.onclick = () => openAlbumDetail(albumRef);
     els.nowAlbum.hidden = false;
 
-    els.npAlbum.textContent = track.album.name;
+    setNpMetaButtonContent(els.npAlbum, track.album.name);
+    els.npAlbum.setAttribute('aria-label', `Album: ${track.album.name}`);
     els.npAlbum.onclick = () => {
       closeNowPlayingView({ restoreFocus: false });
       openAlbumDetail(albumRef);
@@ -1422,6 +1624,8 @@ function updateNowPlaying(state) {
   } else {
     els.nowAlbum.hidden = true;
     els.npAlbum.hidden = true;
+    els.npAlbum.replaceChildren();
+    els.npAlbum.onclick = null;
   }
 
   const artAlt = track.album?.name || track.name || '';
@@ -1483,14 +1687,14 @@ function resetNowPlayingUi() {
   els.nowAlbum.textContent = '';
   els.nowAlbum.onclick = null;
   els.npTitle.textContent = 'Nothing playing';
-  els.npSubtitle.textContent = '';
+  els.npSubtitle.replaceChildren();
   els.npArt.hidden = true;
   els.npArt.removeAttribute('src');
   els.npArtPlaceholder.hidden = false;
   els.npBackdropImg.hidden = true;
   els.npBackdropImg.removeAttribute('src');
   els.npAlbum.hidden = true;
-  els.npAlbum.textContent = '';
+  els.npAlbum.replaceChildren();
   els.npAlbum.onclick = null;
   setPlayPause(true);
   renderProgress(0, 0);
@@ -1506,6 +1710,9 @@ function showSignedOut() {
   lastPlaybackPersistAt = 0;
   currentUser = null;
   currentDetailPlaylistId = null;
+  detailRequestSeq += 1;
+  detailBackStack = [];
+  currentDetailOpener = null;
   activeContextQueue = null;
   lastPlayRequest = null;
   lastKnownPlayback = null;
@@ -1724,7 +1931,7 @@ function bindEvents() {
 
   els.tabSearch.addEventListener('click', () => setTab('search'));
   els.tabLibrary.addEventListener('click', () => setTab('library'));
-  els.detailBackBtn.addEventListener('click', () => closeDetailView());
+  els.detailBackBtn.addEventListener('click', () => closeDetailView({ popBack: true }));
 
   for (const btn of document.querySelectorAll('.subtab')) {
     btn.addEventListener('click', () => loadLibrary(btn.dataset.lib));

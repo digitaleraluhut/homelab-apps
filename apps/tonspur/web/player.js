@@ -112,7 +112,25 @@ export function sanitizePlaybackTrack(track, { fromWebApi = false } = {}) {
   const artists = Array.isArray(track.artists)
     ? track.artists
         .filter((a) => a && typeof a.name === 'string' && a.name)
-        .map((a) => ({ name: a.name }))
+        .map((a) => {
+          const id =
+            typeof a.id === 'string' && a.id
+              ? a.id
+              : typeof a.uri === 'string' && a.uri.startsWith('spotify:artist:')
+                ? a.uri.slice('spotify:artist:'.length)
+                : '';
+          const uri =
+            typeof a.uri === 'string' && a.uri.startsWith('spotify:artist:')
+              ? a.uri
+              : id
+                ? `spotify:artist:${id}`
+                : '';
+          return {
+            name: a.name,
+            ...(id ? { id } : {}),
+            ...(uri ? { uri } : {}),
+          };
+        })
     : [];
 
   const albumName =

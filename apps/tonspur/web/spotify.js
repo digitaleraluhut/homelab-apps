@@ -4,6 +4,7 @@
 import { TransientAuthError, getValidAccessToken, refreshAccessToken } from './pkce.js';
 
 export const SEARCH_LIMIT = 10;
+export const ARTIST_ALBUMS_LIMIT = 10;
 
 export class SpotifyApiError extends Error {
   constructor(status, message, reason = '') {
@@ -124,6 +125,25 @@ export function getAlbum(config, id) {
 
 export function getAlbumTracks(config, id) {
   return apiRequest(config, `/albums/${encodeURIComponent(id)}/tracks?limit=50`);
+}
+
+export function getArtist(config, id) {
+  return apiRequest(config, `/artists/${encodeURIComponent(id)}`);
+}
+
+export function getArtistAlbums(
+  config,
+  id,
+  { offset = 0, limit = ARTIST_ALBUMS_LIMIT, includeGroups = 'album,single' } = {},
+) {
+  const safeLimit = Math.max(1, Math.min(ARTIST_ALBUMS_LIMIT, Math.round(Number(limit) || ARTIST_ALBUMS_LIMIT)));
+  const safeOffset = Math.max(0, Math.round(Number(offset) || 0));
+  const params = new URLSearchParams({
+    include_groups: includeGroups,
+    limit: String(safeLimit),
+    offset: String(safeOffset),
+  });
+  return apiRequest(config, `/artists/${encodeURIComponent(id)}/albums?${params.toString()}`);
 }
 
 export function getPlaylist(config, id) {

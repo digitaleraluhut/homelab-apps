@@ -2559,4 +2559,141 @@ describe('tonspur browser contract tests', () => {
       }
     }
   });
+
+  it('navigates from fullscreen Now Playing to individual artists (multi-artist), spaces >= 44px non-underlined targets, enforces 2026 limit <= 10, and supports Back navigation', async (ctx) => {
+    if (!browser) {
+      ctx.skip();
+      return;
+    }
+
+    const context = await browser.newContext({ viewport: { width: 390, height: 844 } });
+    const page = await context.newPage();
+    try {
+      await signIn(page);
+
+      // Emit a track with two artists (using SDK uri format spotify:artist:<id>).
+      await page.evaluate((baseUrl) => {
+        (window as any).__fakeSpotifyPlayer.emit('player_state_changed', {
+          paused: false,
+          position: 45_000,
+          duration: 215_000,
+          track_window: {
+            current_track: {
+              id: 'track-1',
+              uri: 'spotify:track:track-1',
+              type: 'track',
+              media_type: 'audio',
+              name: 'Midnight Signal',
+              artists: [
+                { uri: 'spotify:artist:artist-1', name: 'The Oscillators' },
+                { uri: 'spotify:artist:artist-2', name: 'Pulse Ensemble' },
+              ],
+              album: {
+                name: 'Test Patterns',
+                uri: 'spotify:album:album-1',
+                images: [{ url: `${baseUrl}/art/album-1-640.svg`, width: 640, height: 640 }],
+              },
+            },
+          },
+        });
+      }, fake.baseUrl);
+
+      await page.click('#now-playing-trigger');
+      const dialog = page.locator('#now-playing-dialog');
+      await dialog.waitFor({ state: 'visible' });
+
+      // Both artists are individual clickable buttons, neither artist nor album is underlined,
+      // both meet >= 44px touch target size, and artist/album targets are clearly separated.
+      const artist1Btn = page.locator('#np-subtitle button.np-artist-btn[data-artist-id="artist-1"]');
+      const artist2Btn = page.locator('#np-subtitle button.np-artist-btn[data-artist-id="artist-2"]');
+      const albumBtn = page.locator('#np-album');
+      await artist1Btn.waitFor({ state: 'visible' });
+      await artist2Btn.waitFor({ state: 'visible' });
+      await albumBtn.waitFor({ state: 'visible' });
+
+      const layoutMetrics = await page.evaluate(() => {
+        const a1 = document.querySelector('#np-subtitle button[data-artist-id="artist-1"]') as HTMLElement;
+        const a2 = document.querySelector('#np-subtitle button[data-artist-id="artist-2"]') as HTMLElement;
+        const alb = document.querySelector('#np-album') as HTMLElement;
+        const r1 = a1.getBoundingClientRect();
+        const r2 = a2.getBoundingClientRect();
+        const ra = alb.getBoundingClientRect();
+        return {
+          a1Decoration: getComputedStyle(a1).textDecorationLine,
+          a2Decoration: getComputedStyle(a2).textDecorationLine,
+          albumDecoration: getComputedStyle(alb).textDecorationLine,
+          a1Height: r1.height,
+          a1Width: r1.width,
+          a2Height: r2.height,
+          a2Width: r2.width,
+          albumHeight: ra.height,
+          albumWidth: ra.width,
+          gapToAlbum: ra.top - Math.max(r1.bottom, r2.bottom),
+          scrollWidth: document.documentElement.scrollWidth,
+          clientWidth: document.documentElement.clientWidth,
+        };
+      });
+      expect(layoutMetrics.a1Decoration).toBe('none');
+      expect(layoutMetrics.a2Decoration).toBe('none');
+      expect(layoutMetrics.albumDecoration).toBe('none');
+      expect(layoutMetrics.a1Height).toBeGreaterThanOrEqual(44);
+      expect(layoutMetrics.a1Width).toBeGreaterThanOrEqual(44);
+      expect(layoutMetrics.a2Height).toBeGreaterThanOrEqual(44);
+      expect(layoutMetrics.a2Width).toBeGreaterThanOrEqual(44);
+      expect(layoutMetrics.albumHeight).toBeGreaterThanOrEqual(44);
+      expect(layoutMetrics.albumWidth).toBeGreaterThanOrEqual(44);
+      expect(layoutMetrics.gapToAlbum).toBeGreaterThanOrEqual(10);
+      expect(layoutMetrics.scrollWidth).toBeLessThanOrEqual(layoutMetrics.clientWidth);
+
+      // Click second artist -> closes fullscreen view and opens minimal Artist view.
+      await artist2Btn.click();
+      await dialog.waitFor({ state: 'hidden' });
+      await page.waitForSelector('[data-testid="artist-header"]');
+      expect(await page.textContent('#detail-title')).toBe('Pulse Ensemble');
+      expect(await page.locator('[data-testid="artist-header"] img.artist-avatar').count()).toBe(1);
+      expect(await page.textContent('#detail-content')).toContain('Harmonic Suite');
+      expect(fake.artistRequests).toEqual(['artist-2']);
+      expect(fake.artistAlbumsRequests).toHaveLength(1);
+      expect(fake.artistAlbumsRequests[0]).toMatchObject({
+        artistId: 'artist-2',
+        includeGroups: 'album,single',
+      });
+      expect(fake.artistAlbumsRequests[0].limit).toBeLessThanOrEqual(10);
+      expect(await page.locator('a[href*="open.spotify.com"]').count()).toBe(0);
+      expect(await page.locator('video').count()).toBe(0);
+
+      // Back returns from Artist view to Search tab.
+      await page.click('#detail-back-btn');
+      await page.waitForSelector('#search-section:not([hidden])');
+
+      // Reload page to verify persisted track retains clickable artist IDs, then open Artist 1.
+      await page.reload();
+      await page.waitForSelector('#app-view:not([hidden])');
+      await page.click('#now-playing-trigger');
+      await dialog.waitFor({ state: 'visible' });
+      await artist1Btn.waitFor({ state: 'visible' });
+      await artist1Btn.click();
+      await dialog.waitFor({ state: 'hidden' });
+      await page.waitForSelector('[data-testid="artist-header"]');
+      expect(await page.textContent('#detail-title')).toBe('The Oscillators');
+      const artist1Content = (await page.textContent('#detail-content')) || '';
+      expect(artist1Content).toContain('Test Patterns');
+      expect(artist1Content).toContain('Carrier Wave');
+
+      // Open a single card from the Artist view -> Back returns to Artist view -> Back returns to Search.
+      const singleCard = page.locator('#detail-content .card', { hasText: 'Carrier Wave' });
+      await singleCard.locator('.card-open-trigger').click();
+      await page.waitForFunction(() => document.querySelector('#detail-title')?.textContent === 'Carrier Wave');
+      await page.waitForSelector('#detail-content .list-row');
+
+      await page.click('#detail-back-btn');
+      await page.waitForSelector('[data-testid="artist-header"]');
+      expect(await page.textContent('#detail-title')).toBe('The Oscillators');
+
+      await page.click('#detail-back-btn');
+      await page.waitForSelector('#search-section:not([hidden])');
+    } finally {
+      await context.close();
+    }
+  });
 });
