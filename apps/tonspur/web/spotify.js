@@ -14,6 +14,22 @@ export class SpotifyApiError extends Error {
   }
 }
 
+export function isDeviceNotFoundError(err) {
+  if (!err || Number(err.status) !== 404) return false;
+  const reason = typeof err.reason === 'string' ? err.reason.toUpperCase() : '';
+  if (reason === 'NO_ACTIVE_DEVICE' || reason === 'DEVICE_NOT_FOUND') return true;
+  const msg = typeof err.message === 'string' ? err.message : '';
+  return /device not found|no active device/i.test(msg);
+}
+
+export function isAutoplayBlockedError(err) {
+  if (!err) return false;
+  const name = typeof err.name === 'string' ? err.name : '';
+  if (name === 'NotAllowedError') return true;
+  const msg = typeof err.message === 'string' ? err.message : '';
+  return /notallowederror|autoplay|user gesture|didn't interact/i.test(msg);
+}
+
 async function apiRequest(config, path, options = {}, retryState = { retried: false, tokenOverride: null }) {
   const token = retryState.tokenOverride || (await getValidAccessToken(config));
   if (!token) {
@@ -118,10 +134,14 @@ export function getPlaylistItems(config, id) {
   return apiRequest(config, `/playlists/${encodeURIComponent(id)}/items?limit=50`);
 }
 
-export function transferPlayback(config, deviceId) {
+export function getDevices(config) {
+  return apiRequest(config, '/me/player/devices');
+}
+
+export function transferPlayback(config, deviceId, { play = false } = {}) {
   return apiRequest(config, '/me/player', {
     method: 'PUT',
-    body: JSON.stringify({ device_ids: [deviceId], play: false }),
+    body: JSON.stringify({ device_ids: [deviceId], play: Boolean(play) }),
   });
 }
 
@@ -130,6 +150,27 @@ export function startPlayback(config, deviceId, payload) {
   return apiRequest(config, `/me/player/play${qs}`, {
     method: 'PUT',
     body: JSON.stringify(payload),
+  });
+}
+
+export function pausePlayback(config, deviceId) {
+  const qs = deviceId ? `?device_id=${encodeURIComponent(deviceId)}` : '';
+  return apiRequest(config, `/me/player/pause${qs}`, {
+    method: 'PUT',
+  });
+}
+
+export function skipToNext(config, deviceId) {
+  const qs = deviceId ? `?device_id=${encodeURIComponent(deviceId)}` : '';
+  return apiRequest(config, `/me/player/next${qs}`, {
+    method: 'POST',
+  });
+}
+
+export function skipToPrevious(config, deviceId) {
+  const qs = deviceId ? `?device_id=${encodeURIComponent(deviceId)}` : '';
+  return apiRequest(config, `/me/player/previous${qs}`, {
+    method: 'POST',
   });
 }
 
