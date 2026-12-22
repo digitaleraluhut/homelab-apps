@@ -2120,7 +2120,10 @@ async function boot() {
   }
 
   const params = new URLSearchParams(window.location.search);
-  const isCallback = window.location.pathname === '/callback' || params.has('code') || params.has('error');
+  const isCallback =
+    params.has('code') ||
+    params.has('error') ||
+    (window.location.pathname === '/callback' && params.has('state'));
 
   if (isCallback) {
     try {
@@ -2130,6 +2133,8 @@ async function boot() {
       showNotice(err.message, 'error', 'auth-error');
       return;
     }
+  } else if (window.location.pathname !== '/') {
+    window.history.replaceState(window.history.state, '', '/');
   }
 
   if (loadSession()) {

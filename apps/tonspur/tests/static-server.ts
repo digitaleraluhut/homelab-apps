@@ -25,6 +25,8 @@ const MIME: Record<string, string> = {
   '.svg': 'image/svg+xml; charset=utf-8',
 };
 
+const STATIC_ASSET_RE = /\.(?:js|mjs|css|json|map|svg|png|jpe?g|gif|webp|ico|woff2?|ttf|webmanifest)$/i;
+
 export async function startStaticWebServer(
   webDir: string,
   buildConfig: (origin: string) => AppRuntimeConfig,
@@ -54,10 +56,15 @@ export async function startStaticWebServer(
     const rel = pathname === '/' ? 'index.html' : pathname.replace(/^\/+/, '');
     const candidate = path.resolve(webDir, rel);
     const insideWebDir = candidate.startsWith(path.resolve(webDir) + path.sep);
-    const target =
-      insideWebDir && existsSync(candidate) && statSync(candidate).isFile()
-        ? candidate
-        : path.join(webDir, 'index.html');
+    const existsAsFile = insideWebDir && existsSync(candidate) && statSync(candidate).isFile();
+
+    if (!existsAsFile && STATIC_ASSET_RE.test(pathname)) {
+      res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+      res.end('Not Found\n');
+      return;
+    }
+
+    const target = existsAsFile ? candidate : path.join(webDir, 'index.html');
 
     const ext = path.extname(target);
     res.writeHead(200, { 'Content-Type': MIME[ext] || 'application/octet-stream' });

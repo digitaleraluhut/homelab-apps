@@ -2696,4 +2696,81 @@ describe('tonspur browser contract tests', () => {
       await context.close();
     }
   });
+
+  it('serves unknown navigation paths with 200, loads root-relative assets, normalizes URL to /, restores last track, preserves OAuth callback, and returns 404 for missing static assets', async (ctx) => {
+    if (!browser) {
+      ctx.skip();
+      return;
+    }
+
+    const context = await browser.newContext({ viewport: { width: 390, height: 844 } });
+    const page = await context.newPage();
+    try {
+      // 1. Real missing static assets return 404 (not index.html).
+      for (const missingAsset of ['/config.js', '/does-not-exist.js', '/missing.css', '/missing.json']) {
+        const res = await context.request.get(`${web.baseUrl}${missingAsset}`);
+        expect(res.status()).toBe(404);
+      }
+
+      // 2. Sign in and play/persist a track so we can verify restoration after deep-path navigation.
+      await signIn(page);
+      await page.evaluate((baseUrl) => {
+        (window as any).__fakeSpotifyPlayer.emit('player_state_changed', {
+          paused: false,
+          position: 62_000,
+          duration: 215_000,
+          context: { uri: 'spotify:album:album-1' },
+          track_window: {
+            current_track: {
+              id: 'track-1',
+              uri: 'spotify:track:track-1',
+              type: 'track',
+              media_type: 'audio',
+              name: 'Midnight Signal',
+              duration_ms: 215_000,
+              artists: [{ uri: 'spotify:artist:artist-1', name: 'The Oscillators' }],
+              album: {
+                name: 'Test Patterns',
+                uri: 'spotify:album:album-1',
+                images: [{ url: `${baseUrl}/art/album-1-640.svg`, width: 640, height: 640 }],
+              },
+            },
+          },
+        });
+      }, fake.baseUrl);
+      expect(await page.textContent('#now-title')).toBe('Midnight Signal');
+
+      // 3. Navigate to unknown deep paths (simulating iOS PWA lock-screen/deep-link navigation):
+      //    must return 200, load all app assets cleanly, normalize URL to '/', and restore the track.
+      for (const deepPath of ['/track/track-1', '/some/deep/unknown/path', '/embedded/index.html', '/callback']) {
+        const failedAssets: string[] = [];
+        const onResponse = (resp: any) => {
+          if (resp.url().startsWith(web.baseUrl) && resp.status() >= 400) {
+            failedAssets.push(`${resp.status()} ${resp.url()}`);
+          }
+        };
+        page.on('response', onResponse);
+        const navRes = await page.goto(`${web.baseUrl}${deepPath}`);
+        expect(navRes?.status()).toBe(200);
+        await page.waitForSelector('#app-view:not([hidden])');
+        await page.waitForFunction(() => window.location.pathname === '/');
+        await page.waitForFunction(
+          () => document.querySelector('#now-title')?.textContent === 'Midnight Signal',
+        );
+        page.off('response', onResponse);
+
+        expect(failedAssets).toEqual([]);
+        expect(await page.evaluate(() => window.location.pathname + window.location.search)).toBe('/');
+        expect(await page.locator('[data-testid="auth-error"]').count()).toBe(0);
+      }
+
+      // 4. OAuth callback with error/code params is NOT disrupted by URL normalization.
+      await page.goto(`${web.baseUrl}/callback?error=access_denied&state=test`);
+      await page.waitForSelector('[data-testid="auth-error"]');
+      expect(await page.textContent('[data-testid="auth-error"]')).toMatch(/cancelled or denied/i);
+      expect(await page.evaluate(() => window.location.pathname)).toBe('/');
+    } finally {
+      await context.close();
+    }
+  });
 });

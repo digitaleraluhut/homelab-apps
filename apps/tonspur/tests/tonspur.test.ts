@@ -115,4 +115,39 @@ describe('tonspur rendered resources', () => {
     expect(app.readinessProbe.httpGet).toEqual({ path: '/healthz', port: 8080 });
     expect(app.livenessProbe.httpGet).toEqual({ path: '/healthz', port: 8080 });
   });
+
+  it('serves index.html for unknown navigation paths while returning 404 for missing static assets and keeping security headers', () => {
+    const conf: string = nginxConfigMap.data['nginx.conf'];
+    // Navigation fallback serves the SPA shell with HTTP 200.
+    expect(conf).toContain('location / { try_files $uri /index.html; }');
+    // Real missing static assets (including .js like /config.js, .css, .json, images) must return 404,
+    // while .html navigation paths are NOT matched by the asset regex so they fall back to /index.html.
+    const assetLocMatch = conf.match(/location\s+~\*\s+([^\s{]+)\s*\{\s*try_files\s+\$uri\s+=404;\s*\}/);
+    expect(assetLocMatch).toBeTruthy();
+    const assetRe = new RegExp(assetLocMatch![1], 'i');
+    expect(assetRe.test('/config.js')).toBe(true);
+    expect(assetRe.test('/missing.css')).toBe(true);
+    expect(assetRe.test('/favicon.ico')).toBe(true);
+    expect(assetRe.test('/missing.json')).toBe(true);
+    expect(assetRe.test('/track/abc123')).toBe(false);
+    expect(assetRe.test('/embedded/index.html')).toBe(false);
+    expect(assetRe.test('/callback')).toBe(false);
+
+    // /config.json keeps no-store and all security headers (nginx does not inherit server add_header when location adds headers).
+    const configLoc = conf.match(/location\s*=\s*\/config\.json\s*\{[\s\S]*?\}/)?.[0] || '';
+    expect(configLoc).toContain('add_header Cache-Control "no-store" always;');
+    expect(configLoc).toContain('add_header X-Content-Type-Options nosniff always;');
+    expect(configLoc).toContain('add_header X-Frame-Options DENY always;');
+    expect(configLoc).toContain('add_header Content-Security-Policy');
+    expect(configLoc).toContain('try_files $uri =404;');
+
+    // Web App Manifest defines root start_url and scope and is linked with a root-relative path.
+    const manifest = JSON.parse(webConfigMap.data['manifest.json']);
+    expect(manifest.start_url).toBe('/');
+    expect(manifest.scope).toBe('/');
+    expect(manifest.display).toBe('standalone');
+    expect(webConfigMap.data['index.html']).toContain('href="/manifest.json"');
+    expect(webConfigMap.data['index.html']).toMatch(/href="\/styles\.css\?v=[0-9a-f]{12}"/);
+    expect(webConfigMap.data['index.html']).toMatch(/src="\/app\.js\?v=[0-9a-f]{12}"/);
+  });
 });
