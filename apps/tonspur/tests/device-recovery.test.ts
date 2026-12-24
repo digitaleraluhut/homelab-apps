@@ -9,11 +9,18 @@ import {
   createPlaybackSnapshot,
   createPlayerController,
   isOffsettableContextUri,
+  isRecoverableSdkError,
   loadLastPlayback,
   saveLastPlayback,
   snapshotFromServerPlayback,
   // @ts-expect-error Plain browser ES modules without .d.ts declarations
 } from '../web/player.js';
+import {
+  AuthError,
+  clearSession,
+  loadSession,
+  // @ts-expect-error Plain browser ES modules without .d.ts declarations
+} from '../web/pkce.js';
 import {
   SpotifyApiError,
   isAutoplayBlockedError,
@@ -749,5 +756,439 @@ describe('last playback persistence, server fallback, resume payloads, and audio
         track: VIDEO_EP,
       }),
     ).toBeNull();
+  });
+});
+
+describe('long-session token expiry, playback_error/authentication_error recovery, and loop prevention', () => {
+  function createMemoryStorage(): Storage {
+    const store = new Map<string, string>();
+    return {
+      get length() {
+        return store.size;
+      },
+      clear() {
+        store.clear();
+      },
+      getItem(key: string) {
+        return store.has(key) ? store.get(key)! : null;
+      },
+      key(index: number) {
+        return [...store.keys()][index] ?? null;
+      },
+      removeItem(key: string) {
+        store.delete(key);
+      },
+      setItem(key: string, value: string) {
+        store.set(key, String(value));
+      },
+    };
+  }
+
+  let players: TokenAwareFakePlayer[] = [];
+  let deviceSeq = 1;
+  let localStorageMock: Storage;
+  let fetchMock: ReturnType<typeof vi.fn>;
+  let nextBehavior: {
+    emitAfterReady?: { event: string; payload: any } | null;
+    failConnect?: boolean;
+  } = {};
+
+  class TokenAwareFakePlayer {
+    options: Record<string, any>;
+    listeners = new Map<string, Set<(payload: any) => void>>();
+    state: any = null;
+    deviceId: string | null = null;
+    tokens: string[] = [];
+    disconnected = false;
+    activates = 0;
+    pauses = 0;
+
+    constructor(options: Record<string, any>) {
+      this.options = options;
+      players.push(this);
+    }
+
+    addListener(event: string, cb: (payload: any) => void) {
+      if (!this.listeners.has(event)) this.listeners.set(event, new Set());
+      this.listeners.get(event)!.add(cb);
+    }
+
+    removeListener(event: string, cb: (payload: any) => void) {
+      this.listeners.get(event)?.delete(cb);
+    }
+
+    emit(event: string, payload?: any) {
+      if (event === 'player_state_changed') this.state = payload;
+      for (const cb of [...(this.listeners.get(event) || [])]) cb(payload);
+    }
+
+    requestToken(): Promise<string> {
+      return new Promise((resolve) => {
+        this.options.getOAuthToken((token: string) => {
+          this.tokens.push(token);
+          resolve(token);
+        });
+      });
+    }
+
+    async connect() {
+      const behavior = { ...nextBehavior };
+      if (behavior.failConnect) return false;
+      await this.requestToken();
+      if (this.disconnected) return true;
+      const assigned = `sdk-session-${deviceSeq++}`;
+      setTimeout(() => {
+        if (this.disconnected) return;
+        this.deviceId = assigned;
+        this.emit('ready', { device_id: assigned });
+        if (behavior.emitAfterReady) {
+          const { event, payload } = behavior.emitAfterReady;
+          setTimeout(() => {
+            if (!this.disconnected) this.emit(event, payload);
+          }, 0);
+        }
+      }, 0);
+      return true;
+    }
+
+    disconnect() {
+      this.disconnected = true;
+    }
+
+    async activateElement() {
+      this.activates += 1;
+    }
+
+    async pause() {
+      this.pauses += 1;
+    }
+
+    async getCurrentState() {
+      return this.state;
+    }
+  }
+
+  function seedSession(overrides: Record<string, unknown> = {}) {
+    localStorageMock.setItem(
+      'tonspur_session',
+      JSON.stringify({
+        accessToken: 'access-1',
+        refreshToken: 'refresh-1',
+        expiresAt: Date.now() + 3_600_000,
+        scope: 'streaming',
+        ...overrides,
+      }),
+    );
+  }
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    players = [];
+    deviceSeq = 1;
+    nextBehavior = {};
+    localStorageMock = createMemoryStorage();
+    fetchMock = vi.fn();
+    vi.stubGlobal('localStorage', localStorageMock);
+    vi.stubGlobal('sessionStorage', createMemoryStorage());
+    vi.stubGlobal('fetch', fetchMock);
+    vi.stubGlobal('window', { Spotify: { Player: TokenAwareFakePlayer } });
+    vi.stubGlobal('document', { hidden: false, visibilityState: 'visible' });
+    clearSession();
+  });
+
+  afterEach(() => {
+    clearSession();
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  it('classifies recoverable SDK errors accurately', () => {
+    expect(isRecoverableSdkError('playback_error', 'Playback error')).toBe(true);
+    expect(isRecoverableSdkError('authentication_error', 'Authentication failed')).toBe(true);
+    expect(isRecoverableSdkError('authentication_error', 'Invalid token scopes.')).toBe(false);
+    expect(isRecoverableSdkError('account_error', 'Premium required')).toBe(false);
+    expect(isRecoverableSdkError('initialization_error', 'DRM missing')).toBe(false);
+  });
+
+  it('never returns the same token twice when SDK re-requests getOAuthToken (prevents TRANSPORT_STALE_TOKEN)', async () => {
+    seedSession({ accessToken: 'access-1', refreshToken: 'refresh-1', expiresAt: Date.now() + 3_600_000 });
+    fetchMock.mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({ access_token: 'access-2', refresh_token: 'refresh-2', expires_in: 3600 }),
+        { status: 200 },
+      ),
+    );
+
+    const ctrl = createPlayerController(TEST_CONFIG, { readyTimeoutMs: 5000 });
+    const initP = ctrl.init();
+    await vi.advanceTimersByTimeAsync(10);
+    await initP;
+    expect(players[0].tokens).toEqual(['access-1']);
+    expect(fetchMock).toHaveBeenCalledTimes(0);
+
+    // SDK asks getOAuthToken a second time even while expiresAt is still > 60s away (e.g. 59 min or 401 retry).
+    const secondToken = await players[0].requestToken();
+    expect(secondToken).toBe('access-2');
+    expect(players[0].tokens).toEqual(['access-1', 'access-2']);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('recovers from expired token + playback_error by refreshing token, rebuilding player silently, and keeping kill-switch active', async () => {
+    seedSession({ accessToken: 'access-1', refreshToken: 'refresh-1', expiresAt: Date.now() + 3_600_000 });
+    fetchMock.mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({ access_token: 'access-2', refresh_token: 'refresh-2', expires_in: 3600 }),
+        { status: 200 },
+      ),
+    );
+
+    const onBlocked = vi.fn();
+    const onRecovered = vi.fn();
+    const onRecoveryFailed = vi.fn();
+    let coordinator: any;
+
+    const ctrl = createPlayerController(TEST_CONFIG, {
+      readyTimeoutMs: 5000,
+      onBlocked,
+      onRecoverableError: (info: any) => {
+        coordinator.recoverFromPlayerError(info);
+      },
+    });
+    const transfers: string[] = [];
+    coordinator = createDeviceRecoveryCoordinator({
+      playerCtrl: ctrl,
+      getDevices: async () => ({ devices: [] }),
+      transferPlayback: async (devId: string) => {
+        transfers.push(devId);
+      },
+      onRecovered,
+      onRecoveryFailed,
+    });
+
+    const initP = ctrl.init();
+    await vi.advanceTimersByTimeAsync(10);
+    await initP;
+    expect(ctrl.getDeviceId()).toBe('sdk-session-1');
+
+    // Simulate 60 minutes passing -> token expired -> SDK emits playback_error.
+    await vi.advanceTimersByTimeAsync(60 * 60_000);
+    players[0].emit('playback_error', { message: 'Playback error' });
+    await vi.advanceTimersByTimeAsync(20);
+
+    expect(players).toHaveLength(2);
+    expect(players[0].disconnected).toBe(true);
+    expect(players[1].tokens).toEqual(['access-2']);
+    expect(ctrl.getDeviceId()).toBe('sdk-session-2');
+    expect(loadSession()?.accessToken).toBe('access-2');
+    // Silent rebuild: no automatic transfer/autoplay!
+    expect(transfers).toHaveLength(0);
+    expect(onRecovered).toHaveBeenCalledTimes(1);
+    expect(onRecoveryFailed).not.toHaveBeenCalled();
+
+    // Audio-only kill-switch stays active on the rebuilt player.
+    players[1].emit('player_state_changed', {
+      paused: false,
+      position: 0,
+      duration: 1_200_000,
+      track_window: { current_track: VIDEO_EP, next_tracks: [], previous_tracks: [] },
+    });
+    expect(players[1].pauses).toBe(1);
+    expect(onBlocked).toHaveBeenCalledTimes(1);
+  });
+
+  it('bounds automatic error recovery on persistent playback_error without looping and surfaces failure cleanly', async () => {
+    seedSession({ accessToken: 'access-1', refreshToken: 'refresh-1', expiresAt: Date.now() + 3_600_000 });
+    let tokenSeq = 2;
+    fetchMock.mockImplementation(async () =>
+      new Response(
+        JSON.stringify({
+          access_token: `access-${tokenSeq}`,
+          refresh_token: `refresh-${tokenSeq++}`,
+          expires_in: 3600,
+        }),
+        { status: 200 },
+      ),
+    );
+
+    const onRecoveryFailed = vi.fn();
+    let coordinator: any;
+    const ctrl = createPlayerController(TEST_CONFIG, {
+      readyTimeoutMs: 5000,
+      onRecoverableError: (info: any) => {
+        coordinator.recoverFromPlayerError(info);
+      },
+    });
+    coordinator = createDeviceRecoveryCoordinator({
+      playerCtrl: ctrl,
+      getDevices: async () => ({ devices: [] }),
+      transferPlayback: async () => {},
+      onRecoveryFailed,
+      maxErrorRecoveries: 2,
+    });
+
+    const initP = ctrl.init();
+    await vi.advanceTimersByTimeAsync(10);
+    await initP;
+
+    // Every rebuilt player immediately fails with playback_error.
+    nextBehavior = { emitAfterReady: { event: 'playback_error', payload: { message: 'DRM broken' } } };
+    players[0].emit('playback_error', { message: 'DRM broken' });
+
+    await vi.advanceTimersByTimeAsync(500);
+
+    // 1 initial + 2 bounded automatic recoveries = 3 players total; no infinite loop!
+    expect(players).toHaveLength(3);
+    expect(ctrl.getDeviceId()).toBeNull();
+    expect(ctrl.hasLiveState()).toBe(false);
+    expect(onRecoveryFailed).toHaveBeenCalledTimes(1);
+    expect(onRecoveryFailed.mock.calls[0][0]).toMatchObject({
+      type: 'playback_error',
+      exhausted: true,
+    });
+  });
+
+  it('stops recovery immediately on invalid_grant (AuthError) without looping', async () => {
+    seedSession({ accessToken: 'access-1', refreshToken: 'refresh-1', expiresAt: Date.now() + 3_600_000 });
+    fetchMock.mockResolvedValueOnce(
+      new Response(JSON.stringify({ error: 'invalid_grant' }), { status: 400 }),
+    );
+
+    const onRecoveryFailed = vi.fn();
+    let coordinator: any;
+    const ctrl = createPlayerController(TEST_CONFIG, {
+      readyTimeoutMs: 5000,
+      onRecoverableError: (info: any) => {
+        coordinator.recoverFromPlayerError(info);
+      },
+    });
+    coordinator = createDeviceRecoveryCoordinator({
+      playerCtrl: ctrl,
+      getDevices: async () => ({ devices: [] }),
+      transferPlayback: async () => {},
+      onRecoveryFailed,
+    });
+
+    const initP = ctrl.init();
+    await vi.advanceTimersByTimeAsync(10);
+    await initP;
+
+    seedSession({ accessToken: 'access-1', refreshToken: 'refresh-1', expiresAt: Date.now() - 10_000 });
+    players[0].emit('authentication_error', { message: 'Authentication failed' });
+    await vi.advanceTimersByTimeAsync(50);
+
+    expect(players).toHaveLength(1);
+    expect(onRecoveryFailed).toHaveBeenCalledTimes(1);
+    expect(onRecoveryFailed.mock.calls[0][0].error).toBeInstanceOf(AuthError);
+    expect(loadSession()).toBeNull();
+  });
+
+  it('proactively rebuilds on checkConnectionOnResume when token expired during long pause without interrupting active playback', async () => {
+    seedSession({ accessToken: 'access-1', refreshToken: 'refresh-1', expiresAt: Date.now() + 3_600_000 });
+    fetchMock.mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({ access_token: 'access-2', refresh_token: 'refresh-2', expires_in: 3600 }),
+        { status: 200 },
+      ),
+    );
+
+    const transfers: string[] = [];
+    const ctrl = createPlayerController(TEST_CONFIG, { readyTimeoutMs: 5000 });
+    const coordinator = createDeviceRecoveryCoordinator({
+      playerCtrl: ctrl,
+      getDevices: async () => ({ devices: [{ id: 'sdk-session-1', is_active: false }] }),
+      transferPlayback: async (devId: string) => {
+        transfers.push(devId);
+      },
+    });
+
+    const initP = ctrl.init();
+    await vi.advanceTimersByTimeAsync(10);
+    await initP;
+
+    // 1. Active playback running even after 56 min -> NEVER interrupt!
+    players[0].emit('player_state_changed', {
+      paused: false,
+      position: 10_000,
+      duration: 200_000,
+      track_window: {
+        current_track: { id: 't1', uri: 'spotify:track:t1', type: 'track', media_type: 'audio' },
+      },
+    });
+    await vi.advanceTimersByTimeAsync(56 * 60_000);
+    expect(await coordinator.checkConnectionOnResume()).toEqual({ action: 'none', reason: 'local-playing' });
+    expect(players).toHaveLength(1);
+
+    // 2. Paused locally after token expiry -> silently refreshes token and rebuilds player without transfer!
+    players[0].emit('player_state_changed', {
+      paused: true,
+      position: 10_000,
+      duration: 200_000,
+      track_window: {
+        current_track: { id: 't1', uri: 'spotify:track:t1', type: 'track', media_type: 'audio' },
+      },
+    });
+    const resP = coordinator.checkConnectionOnResume();
+    await vi.advanceTimersByTimeAsync(20);
+    await expect(resP).resolves.toEqual({ action: 'reconnected', reason: 'token-expired' });
+    expect(players).toHaveLength(2);
+    expect(players[1].tokens).toEqual(['access-2']);
+    expect(transfers).toHaveLength(0);
+  });
+
+  it('removes a stale real Spotify SDK iframe and reloads the script when reloadSdk is requested', async () => {
+    seedSession({ accessToken: 'access-1', refreshToken: 'refresh-1', expiresAt: Date.now() + 3_600_000 });
+    fetchMock.mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({ access_token: 'access-2', refresh_token: 'refresh-2', expires_in: 3600 }),
+        { status: 200 },
+      ),
+    );
+
+    const fakeIframe = { remove: vi.fn() };
+    const fakeScript = {
+      getAttribute: (name: string) => (name === 'src' ? TEST_CONFIG.sdkUrl : null),
+      remove: vi.fn(),
+    };
+    const appendedScripts: any[] = [];
+    const docStub: any = {
+      hidden: false,
+      visibilityState: 'visible',
+      querySelectorAll: (sel: string) => {
+        if (sel.includes('iframe')) return [fakeIframe];
+        if (sel.includes('script')) return [fakeScript];
+        return [];
+      },
+      createElement: (tag: string) => ({ tagName: tag.toUpperCase(), src: '', async: false }),
+      head: {
+        appendChild: (el: any) => {
+          appendedScripts.push(el);
+          setTimeout(() => {
+            (globalThis.window as any).Spotify = { Player: TokenAwareFakePlayer };
+            (globalThis.window as any).onSpotifyWebPlaybackSDKReady?.();
+          }, 0);
+        },
+      },
+    };
+    vi.stubGlobal('document', docStub);
+
+    const ctrl = createPlayerController(TEST_CONFIG, { readyTimeoutMs: 5000 });
+    const initP = ctrl.init();
+    await vi.advanceTimersByTimeAsync(10);
+    await initP;
+
+    const reconnectP = ctrl.reconnect({
+      activate: false,
+      reason: 'error-recovery',
+      forceTokenRefresh: true,
+      reloadSdk: true,
+    });
+    await vi.advanceTimersByTimeAsync(20);
+    await expect(reconnectP).resolves.toBe('sdk-session-2');
+
+    expect(fakeIframe.remove).toHaveBeenCalledTimes(1);
+    expect(fakeScript.remove).toHaveBeenCalledTimes(1);
+    expect(appendedScripts).toHaveLength(1);
+    expect(appendedScripts[0].src).toBe(TEST_CONFIG.sdkUrl);
+    expect(players[1].tokens).toEqual(['access-2']);
   });
 });

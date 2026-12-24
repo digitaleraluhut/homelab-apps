@@ -21,7 +21,7 @@ const VERIFIER_KEY = 'tonspur_pkce_verifier';
 const STATE_KEY = 'tonspur_pkce_state';
 const REFRESH_LOCK_NAME = 'tonspur_token_refresh';
 const EXPIRY_SKEW_MS = 60_000;
-const RESUME_REFRESH_BUFFER_MS = 5 * 60_000;
+export const RESUME_REFRESH_BUFFER_MS = 5 * 60_000;
 
 export class AuthError extends Error {
   constructor(message) {
@@ -99,7 +99,7 @@ function parseSession(raw) {
   }
 }
 
-function isSessionExpiring(session, bufferMs = EXPIRY_SKEW_MS) {
+export function isSessionExpiring(session, bufferMs = EXPIRY_SKEW_MS) {
   if (!session || typeof session.expiresAt !== 'number' || !Number.isFinite(session.expiresAt)) {
     return true;
   }
