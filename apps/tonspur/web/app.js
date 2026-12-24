@@ -960,6 +960,14 @@ function resetNpSubtitleScroll() {
   updateNpSubtitleFade();
 }
 
+function syncModalNoticesHeight() {
+  const height =
+    isNowPlayingOpen && els.notices && els.notices.childElementCount > 0
+      ? Math.ceil(els.notices.getBoundingClientRect().height)
+      : 0;
+  document.documentElement.style.setProperty('--modal-notices-height', `${height}px`);
+}
+
 function openNowPlayingView() {
   if (isNowPlayingOpen || els.playerBar.hidden) return;
   const active = document.activeElement;
@@ -974,6 +982,7 @@ function openNowPlayingView() {
   updateNpSubtitleFade();
   els.nowPlayingTrigger.setAttribute('aria-expanded', 'true');
   document.body.classList.add('modal-open');
+  syncModalNoticesHeight();
   nowPlayingHistoryPushed = true;
   window.history.pushState({ ...(window.history.state || {}), tonspurNowPlaying: true }, '');
   els.npCloseBtn.focus();
@@ -991,6 +1000,7 @@ function closeNowPlayingView({ fromPopstate = false, restoreFocus = true } = {})
   els.nowPlayingDialog.hidden = true;
   els.nowPlayingTrigger.setAttribute('aria-expanded', 'false');
   document.body.classList.remove('modal-open');
+  syncModalNoticesHeight();
 
   if (nowPlayingHistoryPushed && !fromPopstate) {
     nowPlayingHistoryPushed = false;
@@ -2270,7 +2280,16 @@ function bindEvents() {
     e.target.scrollIntoView({ block: 'nearest', inline: 'nearest' });
     updateNpSubtitleFade();
   });
-  window.addEventListener('resize', updateNpSubtitleFade);
+  window.addEventListener('resize', () => {
+    updateNpSubtitleFade();
+    syncModalNoticesHeight();
+  });
+  if (typeof ResizeObserver === 'function' && els.notices) {
+    new ResizeObserver(syncModalNoticesHeight).observe(els.notices);
+  }
+  if (typeof MutationObserver === 'function' && els.notices) {
+    new MutationObserver(syncModalNoticesHeight).observe(els.notices, { childList: true });
+  }
 
   els.playPauseBtn.addEventListener('click', handleTogglePlay);
   els.prevBtn.addEventListener('click', handlePreviousTrack);

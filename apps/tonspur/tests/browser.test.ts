@@ -3040,4 +3040,182 @@ describe('tonspur browser contract tests', () => {
       await context.close();
     }
   });
+
+  for (const vp of [
+    { label: 'iPhone SE with status bar (375x647)', width: 375, height: 647, minArtWithNotice: 150 },
+    { label: 'small SE with status bar (320x548)', width: 320, height: 548, minArtWithNotice: 80 },
+    { label: 'iPhone 14 (390x844)', width: 390, height: 844, minArtWithNotice: 240 },
+    { label: 'desktop (1280x800)', width: 1280, height: 800, minArtWithNotice: 240 },
+  ]) {
+    it(`fits fullscreen Now Playing without clipping, scrolling, or overlap at ${vp.label} including 2-line title, multi-artist, and visible notice`, async (ctx) => {
+      if (!browser) {
+        ctx.skip();
+        return;
+      }
+
+      const context = await browser.newContext({ viewport: { width: vp.width, height: vp.height } });
+      const page = await context.newPage();
+      try {
+        await signIn(page);
+
+        // List view: topbar and mini-player stay completely inside the viewport with no horizontal overflow.
+        const listMetrics = await page.evaluate(() => {
+          const topbar = document.querySelector('.topbar')!.getBoundingClientRect();
+          const bar = document.querySelector('#player-bar')!.getBoundingClientRect();
+          return {
+            topbarTop: topbar.top,
+            topbarRight: topbar.right,
+            barTop: bar.top,
+            barBottom: bar.bottom,
+            barRight: bar.right,
+            scrollWidth: document.documentElement.scrollWidth,
+            clientWidth: document.documentElement.clientWidth,
+            innerWidth: window.innerWidth,
+            innerHeight: window.innerHeight,
+          };
+        });
+        expect(listMetrics.topbarTop).toBeGreaterThanOrEqual(0);
+        expect(listMetrics.topbarRight).toBeLessThanOrEqual(listMetrics.innerWidth + 1);
+        expect(listMetrics.barBottom).toBeLessThanOrEqual(listMetrics.innerHeight + 1);
+        expect(listMetrics.barRight).toBeLessThanOrEqual(listMetrics.innerWidth + 1);
+        expect(listMetrics.scrollWidth).toBeLessThanOrEqual(listMetrics.clientWidth);
+
+        // Emit a track with a long 2-line title, 4 artists, and an album.
+        await page.evaluate((baseUrl) => {
+          (window as any).__fakeSpotifyPlayer.emit('player_state_changed', {
+            paused: false,
+            position: 45_000,
+            duration: 215_000,
+            track_window: {
+              current_track: {
+                id: 'track-1',
+                uri: 'spotify:track:track-1',
+                type: 'track',
+                media_type: 'audio',
+                name: 'Midnight Signal Through Endless Analog Twilight Waves',
+                artists: [
+                  { uri: 'spotify:artist:artist-1', name: 'The Oscillators' },
+                  { uri: 'spotify:artist:artist-2', name: 'Pulse Ensemble' },
+                  { uri: 'spotify:artist:artist-3', name: 'Analog Horizon' },
+                  { uri: 'spotify:artist:artist-4', name: 'Velvet Synthesizer' },
+                ],
+                album: {
+                  name: 'Test Patterns — Collector Edition',
+                  uri: 'spotify:album:album-1',
+                  images: [{ url: `${baseUrl}/art/album-1-640.svg`, width: 640, height: 640 }],
+                },
+              },
+            },
+          });
+        }, fake.baseUrl);
+
+        await page.click('#now-playing-trigger');
+        const dialog = page.locator('#now-playing-dialog');
+        await dialog.waitFor({ state: 'visible' });
+
+        const checkFullscreenLayout = async (expectNotice: boolean) => {
+          const metrics = await page.evaluate((withNotice) => {
+            const dlg = document.querySelector('#now-playing-dialog') as HTMLElement;
+            const rect = (sel: string) => {
+              const el = document.querySelector(sel) as HTMLElement | null;
+              if (!el) return null;
+              const r = el.getBoundingClientRect();
+              return { top: r.top, bottom: r.bottom, left: r.left, right: r.right, width: r.width, height: r.height };
+            };
+            const noticeEl = withNotice ? (document.querySelector('#notices .notice') as HTMLElement | null) : null;
+            return {
+              vw: window.innerWidth,
+              vh: window.innerHeight,
+              dlgScrollHeight: dlg.scrollHeight,
+              dlgClientHeight: dlg.clientHeight,
+              docScrollWidth: document.documentElement.scrollWidth,
+              docClientWidth: document.documentElement.clientWidth,
+              notice: noticeEl ? noticeEl.getBoundingClientRect().toJSON() : null,
+              topbar: rect('.np-topbar'),
+              closeBtn: rect('#np-close-btn'),
+              art: rect('#np-art'),
+              metaRow: rect('.np-meta-row'),
+              title: rect('#np-title'),
+              subtitle: rect('#np-subtitle'),
+              album: rect('#np-album'),
+              addBtn: rect('#np-add-to-playlist-btn'),
+              progress: rect('.np-progress'),
+              slider: rect('#np-seek-slider'),
+              timePos: rect('#np-time-pos'),
+              timeDur: rect('#np-time-dur'),
+              transport: rect('.np-transport'),
+              prevBtn: rect('#np-prev-btn'),
+              playBtn: rect('#np-play-pause-btn'),
+              nextBtn: rect('#np-next-btn'),
+            };
+          }, expectNotice);
+
+          expect(metrics.dlgScrollHeight).toBeLessThanOrEqual(metrics.dlgClientHeight + 1);
+          expect(metrics.docScrollWidth).toBeLessThanOrEqual(metrics.docClientWidth);
+
+          const requiredBoxes = [
+            metrics.topbar,
+            metrics.closeBtn,
+            metrics.art,
+            metrics.metaRow,
+            metrics.title,
+            metrics.subtitle,
+            metrics.album,
+            metrics.addBtn,
+            metrics.progress,
+            metrics.slider,
+            metrics.timePos,
+            metrics.timeDur,
+            metrics.transport,
+            metrics.prevBtn,
+            metrics.playBtn,
+            metrics.nextBtn,
+          ];
+          for (const box of requiredBoxes) {
+            expect(box).toBeTruthy();
+            expect(box!.top).toBeGreaterThanOrEqual(-0.5);
+            expect(box!.left).toBeGreaterThanOrEqual(-0.5);
+            expect(box!.bottom).toBeLessThanOrEqual(metrics.vh + 0.5);
+            expect(box!.right).toBeLessThanOrEqual(metrics.vw + 0.5);
+          }
+
+          // Square and clearly visible album art.
+          expect(Math.abs(metrics.art!.width - metrics.art!.height)).toBeLessThanOrEqual(2);
+          expect(metrics.art!.width).toBeGreaterThanOrEqual(expectNotice ? vp.minArtWithNotice : vp.minArtWithNotice + 40);
+          expect(metrics.art!.width).toBeLessThanOrEqual(422);
+
+          // Touch targets remain large.
+          expect(metrics.playBtn!.width).toBeGreaterThanOrEqual(52);
+          expect(metrics.playBtn!.height).toBeGreaterThanOrEqual(52);
+          expect(metrics.prevBtn!.width).toBeGreaterThanOrEqual(44);
+          expect(metrics.nextBtn!.width).toBeGreaterThanOrEqual(44);
+
+          // Strict vertical ordering with zero overlap.
+          if (expectNotice) {
+            expect(metrics.notice).toBeTruthy();
+            expect(metrics.notice.top).toBeGreaterThanOrEqual(-0.5);
+            expect(metrics.notice.bottom).toBeLessThanOrEqual(metrics.topbar!.top + 1);
+          }
+          expect(metrics.topbar!.bottom).toBeLessThanOrEqual(metrics.art!.top + 1);
+          expect(metrics.art!.bottom).toBeLessThanOrEqual(metrics.metaRow!.top + 1);
+          expect(metrics.metaRow!.bottom).toBeLessThanOrEqual(metrics.progress!.top + 1);
+          expect(metrics.progress!.bottom).toBeLessThanOrEqual(metrics.transport!.top + 1);
+        };
+
+        // 1. Without notice
+        await checkFullscreenLayout(false);
+
+        // 2. With a visible notice (autoplay blocked warning)
+        await page.evaluate(() => {
+          (window as any).__fakeSpotifyPlayer.emit('autoplay_failed', { message: 'Autoplay blocked' });
+        });
+        await page.locator('[data-testid="autoplay-blocked-notice"]').waitFor({ state: 'visible' });
+        // Let ResizeObserver update --modal-notices-height on next frame.
+        await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
+        await checkFullscreenLayout(true);
+      } finally {
+        await context.close();
+      }
+    });
+  }
 });
