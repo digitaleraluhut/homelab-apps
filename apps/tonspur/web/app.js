@@ -2022,9 +2022,10 @@ function bindEvents() {
   });
 
   const MINI_BAR_EXCLUDED_SELECTOR =
-    'button:not(#now-playing-trigger), a[href], input, select, textarea, label, .progress-row';
+    'button:not(#now-playing-trigger), a[href], input, select, textarea, label, .progress-row, .transport';
   const MINI_SLIDER_GUARD_Y = 16;
   const MINI_SLIDER_GUARD_X = 12;
+  const MINI_TRANSPORT_GUARD = 12;
   const MINI_SCRUB_CLICK_SUPPRESS_MS = 400;
   let lastMiniScrubAt = 0;
   let miniPointerStartedExcluded = false;
@@ -2043,10 +2044,27 @@ function bindEvents() {
     return clientX >= left && clientX <= right && clientY >= top && clientY <= bottom;
   };
 
+  const isPointNearMiniTransport = (clientX, clientY) => {
+    const transport = els.playPauseBtn?.closest('.transport');
+    if (!transport || !Number.isFinite(clientX) || !Number.isFinite(clientY)) return false;
+    const rect = transport.getBoundingClientRect();
+    if (rect.width <= 0 && rect.height <= 0) return false;
+    return (
+      clientX >= rect.left - MINI_TRANSPORT_GUARD &&
+      clientX <= rect.right + MINI_TRANSPORT_GUARD &&
+      clientY >= rect.top - MINI_TRANSPORT_GUARD &&
+      clientY <= rect.bottom + MINI_TRANSPORT_GUARD
+    );
+  };
+
   const isExcludedMiniBarInteraction = (target, clientX, clientY, { isPointer = true } = {}) => {
     const el = target instanceof Element ? target : null;
     if (el?.closest(MINI_BAR_EXCLUDED_SELECTOR)) return true;
-    if (isPointer && !el?.closest('#now-playing-trigger, #now-art') && isPointNearMiniSlider(clientX, clientY)) {
+    if (
+      isPointer &&
+      !el?.closest('#now-playing-trigger, #now-art') &&
+      (isPointNearMiniSlider(clientX, clientY) || isPointNearMiniTransport(clientX, clientY))
+    ) {
       return true;
     }
     return false;

@@ -3218,4 +3218,161 @@ describe('tonspur browser contract tests', () => {
       }
     });
   }
+
+  for (const vp of [
+    { label: 'iPhone SE with status bar (375x647)', width: 375, height: 647 },
+    { label: 'small SE with status bar (320x548)', width: 320, height: 548 },
+  ]) {
+    it(`renders a taller mobile mini-player with >=52px play, >=44px prev/next, slider spacing, single-line ellipsis, list clearance, and tap-near-play guard at ${vp.label}`, async (ctx) => {
+      if (!browser) {
+        ctx.skip();
+        return;
+      }
+
+      const context = await browser.newContext({ viewport: { width: vp.width, height: vp.height } });
+      const page = await context.newPage();
+      try {
+        await signIn(page);
+
+        // Populate search results so the list extends past the viewport and we can verify bottom padding clearance.
+        await page.fill('#search-input', 'show');
+        await page.click('#search-btn');
+        await page.waitForSelector('#search-results .list-row');
+
+        await page.evaluate((baseUrl) => {
+          (window as any).__fakeSpotifyPlayer.emit('player_state_changed', {
+            paused: false,
+            position: 45_000,
+            duration: 215_000,
+            track_window: {
+              current_track: {
+                id: 'track-1',
+                uri: 'spotify:track:track-1',
+                type: 'track',
+                media_type: 'audio',
+                name: 'Midnight Signal Through Endless Analog Twilight Waves (Extended Mix)',
+                artists: [
+                  { uri: 'spotify:artist:artist-1', name: 'The Oscillators' },
+                  { uri: 'spotify:artist:artist-2', name: 'Pulse Ensemble' },
+                ],
+                album: {
+                  name: 'Test Patterns',
+                  uri: 'spotify:album:album-1',
+                  images: [{ url: `${baseUrl}/art/album-1-640.svg`, width: 640, height: 640 }],
+                },
+              },
+            },
+          });
+        }, fake.baseUrl);
+
+        const metrics = await page.evaluate(() => {
+          const rect = (sel: string) => {
+            const r = document.querySelector(sel)!.getBoundingClientRect();
+            return { top: r.top, bottom: r.bottom, left: r.left, right: r.right, width: r.width, height: r.height };
+          };
+          const titleEl = document.querySelector('#now-title') as HTMLElement;
+          const subEl = document.querySelector('#now-subtitle') as HTMLElement;
+          const titleStyle = getComputedStyle(titleEl);
+          const subStyle = getComputedStyle(subEl);
+          return {
+            vw: window.innerWidth,
+            vh: window.innerHeight,
+            docScrollWidth: document.documentElement.scrollWidth,
+            docClientWidth: document.documentElement.clientWidth,
+            bar: rect('#player-bar'),
+            nowPlaying: rect('#now-playing'),
+            title: rect('#now-title'),
+            subtitle: rect('#now-subtitle'),
+            titleWhiteSpace: titleStyle.whiteSpace,
+            titleTextOverflow: titleStyle.textOverflow,
+            subWhiteSpace: subStyle.whiteSpace,
+            subTextOverflow: subStyle.textOverflow,
+            progressRow: rect('.progress-row'),
+            slider: rect('#seek-slider'),
+            transport: rect('.transport'),
+            prev: rect('#prev-btn'),
+            play: rect('#play-pause-btn'),
+            next: rect('#next-btn'),
+          };
+        });
+
+        // No horizontal overflow and all mini-player controls stay inside the viewport.
+        expect(metrics.docScrollWidth).toBeLessThanOrEqual(metrics.docClientWidth);
+        for (const box of [metrics.bar, metrics.nowPlaying, metrics.slider, metrics.prev, metrics.play, metrics.next]) {
+          expect(box.top).toBeGreaterThanOrEqual(0);
+          expect(box.left).toBeGreaterThanOrEqual(0);
+          expect(box.bottom).toBeLessThanOrEqual(metrics.vh + 0.5);
+          expect(box.right).toBeLessThanOrEqual(metrics.vw + 0.5);
+        }
+
+        // Large touch targets: Play/Pause >= 52px and clearly the largest; Prev/Next >= 44px.
+        expect(metrics.play.width).toBeGreaterThanOrEqual(52);
+        expect(metrics.play.height).toBeGreaterThanOrEqual(52);
+        expect(metrics.prev.width).toBeGreaterThanOrEqual(44);
+        expect(metrics.prev.height).toBeGreaterThanOrEqual(44);
+        expect(metrics.next.width).toBeGreaterThanOrEqual(44);
+        expect(metrics.next.height).toBeGreaterThanOrEqual(44);
+        expect(metrics.play.width).toBeGreaterThan(metrics.prev.width);
+        expect(metrics.play.height).toBeGreaterThan(metrics.prev.height);
+        expect(metrics.play.width).toBeGreaterThan(metrics.next.width);
+
+        // Clear spacing between slider and transport buttons (no crowding/overlap).
+        expect(metrics.play.top - metrics.slider.bottom).toBeGreaterThanOrEqual(10);
+        expect(metrics.slider.top - metrics.nowPlaying.bottom).toBeGreaterThanOrEqual(8);
+
+        // Single-line title/artist with ellipsis and sensible width even at 320px.
+        expect(metrics.titleWhiteSpace).toBe('nowrap');
+        expect(metrics.titleTextOverflow).toBe('ellipsis');
+        expect(metrics.subWhiteSpace).toBe('nowrap');
+        expect(metrics.subTextOverflow).toBe('ellipsis');
+        expect(metrics.title.height).toBeLessThanOrEqual(26);
+        expect(metrics.subtitle.height).toBeLessThanOrEqual(24);
+        expect(metrics.title.width).toBeGreaterThanOrEqual(180);
+
+        // List bottom padding clears the taller mini-player when scrolled all the way down.
+        const lastRowClearance = await page.evaluate(() => {
+          window.scrollTo(0, document.documentElement.scrollHeight);
+          const barRect = document.querySelector('#player-bar')!.getBoundingClientRect();
+          const containerRect = document.querySelector('.container')!.getBoundingClientRect();
+          const containerPadBottom = parseFloat(getComputedStyle(document.querySelector('.container')!).paddingBottom);
+          const groups = document.querySelectorAll('#search-results .result-group');
+          const lastGroup = groups[groups.length - 1] as HTMLElement | undefined;
+          return {
+            barTop: barRect.top,
+            barHeight: barRect.height,
+            containerPadBottom,
+            containerBottom: containerRect.bottom,
+            lastGroupBottom: lastGroup ? lastGroup.getBoundingClientRect().bottom : 0,
+          };
+        });
+        expect(lastRowClearance.containerPadBottom).toBeGreaterThanOrEqual(lastRowClearance.barHeight);
+        expect(lastRowClearance.lastGroupBottom).toBeLessThanOrEqual(lastRowClearance.barTop + 1);
+
+        const dialog = page.locator('#now-playing-dialog');
+
+        // Tapping NEAR Play (between Prev & Play, between Play & Next, just above Play, just below Play,
+        // and to the left/right of Prev/Next on the transport row) must NOT open fullscreen.
+        const nearPlayPoints = [
+          { x: (metrics.prev.right + metrics.play.left) / 2, y: metrics.play.top + metrics.play.height / 2 },
+          { x: (metrics.play.right + metrics.next.left) / 2, y: metrics.play.top + metrics.play.height / 2 },
+          { x: metrics.play.left + metrics.play.width / 2, y: metrics.play.top - 6 },
+          { x: metrics.play.left + metrics.play.width / 2, y: Math.min(metrics.vh - 2, metrics.play.bottom + 6) },
+          { x: Math.max(4, metrics.prev.left - 12), y: metrics.play.top + metrics.play.height / 2 },
+          { x: Math.min(metrics.vw - 4, metrics.next.right + 12), y: metrics.play.top + metrics.play.height / 2 },
+        ];
+        for (const pt of nearPlayPoints) {
+          await page.mouse.click(pt.x, pt.y);
+          expect(await dialog.isVisible()).toBe(false);
+        }
+
+        // Tapping the bar's track/title area still opens fullscreen Now Playing.
+        await page.click('#now-playing-trigger');
+        await dialog.waitFor({ state: 'visible' });
+        await page.click('#np-close-btn');
+        await dialog.waitFor({ state: 'hidden' });
+      } finally {
+        await context.close();
+      }
+    });
+  }
 });
