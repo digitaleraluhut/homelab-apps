@@ -3040,4 +3040,252 @@ describe('tonspur browser contract tests', () => {
       await context.close();
     }
   });
+
+  it('recovers from expired token and playback_error after a long session: refreshes token, rebuilds player without autoplay, preserves track/position/context, and next Play tap activates synchronously and succeeds', async (ctx) => {
+    if (!browser) {
+      ctx.skip();
+      return;
+    }
+
+    const context = await browser.newContext();
+    const page = await context.newPage();
+    try {
+      await signIn(page);
+
+      // 1. Open "My Evening Queue" playlist and start Track 1, then emit live playback at 1:15.
+      await page.click('#tab-library');
+      await page.click('.subtab[data-lib="playlists"]');
+      const plCard = page.locator('#library-results .card', { hasText: 'My Evening Queue' });
+      await plCard.waitFor();
+      await plCard.getByRole('button', { name: 'Open' }).click();
+      await page.waitForSelector('#detail-content .list-row');
+      const firstRow = page.locator('#detail-content .list-row', { hasText: 'Midnight Signal' });
+      await firstRow.getByRole('button', { name: 'Play', exact: true }).click();
+      await waitForCondition(() => fake.playRequests.length >= 1);
+
+      const initialToken = await page.evaluate(() => (window as any).__fakeSpotifyPlayer.lastToken);
+      expect(initialToken).toBeTruthy();
+
+      await page.evaluate((baseUrl) => {
+        (window as any).__fakeSpotifyPlayer.emit('player_state_changed', {
+          paused: false,
+          position: 75_000,
+          duration: 215_000,
+          context: { uri: 'spotify:playlist:playlist-ok' },
+          track_window: {
+            current_track: {
+              id: 'track-1',
+              uri: 'spotify:track:track-1',
+              type: 'track',
+              media_type: 'audio',
+              name: 'Midnight Signal',
+              duration_ms: 215_000,
+              artists: [{ id: 'artist-1', uri: 'spotify:artist:artist-1', name: 'The Oscillators' }],
+              album: {
+                name: 'Test Patterns',
+                uri: 'spotify:album:album-1',
+                images: [{ url: `${baseUrl}/art/album-1-640.svg`, width: 640, height: 640 }],
+              },
+            },
+            next_tracks: [],
+            previous_tracks: [],
+          },
+        });
+      }, fake.baseUrl);
+      expect(await page.textContent('#now-title')).toBe('Midnight Signal');
+
+      // 2. Simulate 60-minute token expiry on Spotify + SDK emitting playback_error.
+      const playCountBeforeError = fake.playRequests.length;
+      const transferCountBeforeError = fake.transferRequests.length;
+      fake.revokeAccessToken(initialToken);
+      await page.evaluate(() => {
+        const s = JSON.parse(localStorage.getItem('tonspur_session') || '{}');
+        s.expiresAt = Date.now() - 5_000;
+        localStorage.setItem('tonspur_session', JSON.stringify(s));
+        (window as any).__fakeSpotifyPlayer.emit('playback_error', { message: 'Playback error' });
+      });
+
+      // Recovery must refresh the token and rebuild the SDK player to fake-device-2 WITHOUT autoplaying!
+      await page.waitForFunction(
+        () => (window as any).__fakeSpotifyPlayer?.deviceId === 'fake-device-2',
+        undefined,
+        { timeout: 3000 },
+      );
+      await page.waitForTimeout(150);
+
+      expect(fake.refreshCount).toBe(1);
+      expect(fake.playRequests).toHaveLength(playCountBeforeError); // No automatic playback!
+      expect(fake.transferRequests).toHaveLength(transferCountBeforeError); // No device hijack!
+
+      const recovered = await page.evaluate(() => ({
+        playersCount: (window as any).__fakeSpotifyPlayers.length,
+        oldDisconnected: (window as any).__fakeSpotifyPlayers[0].disconnected,
+        newDeviceId: (window as any).__fakeSpotifyPlayer.deviceId,
+        newToken: (window as any).__fakeSpotifyPlayer.lastToken,
+        newActivated: (window as any).__fakeSpotifyPlayer.activated,
+        title: document.querySelector('#now-title')?.textContent,
+        playLabel: document.querySelector('#play-pause-btn')?.getAttribute('aria-label'),
+        timePos: document.querySelector('#time-pos')?.textContent,
+        status: document.querySelector('#device-status')?.textContent,
+        errorNotices: document.querySelectorAll('[data-testid="player-error"]').length,
+      }));
+      expect(recovered.playersCount).toBe(2);
+      expect(recovered.oldDisconnected).toBe(true);
+      expect(recovered.newDeviceId).toBe('fake-device-2');
+      expect(recovered.newToken).toBeTruthy();
+      expect(recovered.newToken).not.toBe(initialToken);
+      expect(recovered.newActivated).toBe(false);
+      expect(recovered.title).toBe('Midnight Signal');
+      expect(recovered.playLabel).toBe('Play');
+      expect(recovered.timePos).toMatch(/^1:1[56]$/);
+      expect(recovered.status).toContain('Player ready');
+      expect(recovered.errorNotices).toBe(0);
+
+      // 3. Next tap on Play synchronously activates fake-device-2 and resumes Track 1 in playlist context
+      //    at the preserved position using the newly refreshed token!
+      await page.click('#play-pause-btn');
+      await waitForCondition(() => fake.playRequests.length >= playCountBeforeError + 1);
+
+      const resumedPlay = fake.playRequests.at(-1)!;
+      expect(resumedPlay.deviceId).toBe('fake-device-2');
+      expect(resumedPlay.token).toBe(recovered.newToken);
+      expect(resumedPlay.body).toMatchObject({
+        context_uri: 'spotify:playlist:playlist-ok',
+        offset: { uri: 'spotify:track:track-1' },
+      });
+      expect(Number(resumedPlay.body.position_ms)).toBeGreaterThanOrEqual(75_000);
+      expect(Number(resumedPlay.body.position_ms)).toBeLessThan(80_000);
+      expect(await page.evaluate(() => (window as any).__fakeSpotifyPlayer.activated)).toBe(true);
+    } finally {
+      await context.close();
+    }
+  });
+
+  it('stops reconnecting after bounded retries on persistent playback_error and displays an understandable error message without looping', async (ctx) => {
+    if (!browser) {
+      ctx.skip();
+      return;
+    }
+
+    const context = await browser.newContext();
+    const page = await context.newPage();
+    try {
+      await signIn(page);
+
+      // Configure Fake-SDK so every rebuilt player emits playback_error right after ready.
+      await page.evaluate(() => {
+        (window as any).__fakeSpotifySdkBehavior = {
+          emitAfterReady: {
+            event: 'playback_error',
+            payload: { message: 'Persistent audio pipeline failure' },
+          },
+        };
+        (window as any).__fakeSpotifyPlayer.emit('playback_error', {
+          message: 'Persistent audio pipeline failure',
+        });
+      });
+
+      const notice = page.locator('[data-testid="player-error"]');
+      await notice.waitFor({ timeout: 3000 });
+      await page.waitForTimeout(300);
+
+      // Must stop after 2 bounded automatic recoveries (1 initial + 2 rebuilt = 3 total) with no loop.
+      const sdkStats = await page.evaluate(() => ({
+        playersCount: (window as any).__fakeSpotifyPlayers.length,
+        connects: (window as any).__fakeSpotifySdkLog.connects,
+        lastDisconnected: (window as any).__fakeSpotifyPlayer.disconnected,
+      }));
+      expect(sdkStats.playersCount).toBe(3);
+      expect(sdkStats.connects).toBe(3);
+      expect(sdkStats.lastDisconnected).toBe(true);
+
+      const noticeText = (await notice.textContent()) || '';
+      expect(noticeText).toMatch(/could not be restored|repeated errors/i);
+      expect(noticeText).toContain('Persistent audio pipeline failure');
+    } finally {
+      await context.close();
+    }
+  });
+
+  it('proactively refreshes expired token and rebuilds player silently on visibilitychange after long pause so next Play tap works immediately', async (ctx) => {
+    if (!browser) {
+      ctx.skip();
+      return;
+    }
+
+    const context = await browser.newContext();
+    const page = await context.newPage();
+    try {
+      await signIn(page);
+      const initialToken = await page.evaluate(() => (window as any).__fakeSpotifyPlayer.lastToken);
+
+      // Load a paused track at 0:52 in album context.
+      await page.evaluate((baseUrl) => {
+        (window as any).__fakeSpotifyPlayer.emit('player_state_changed', {
+          paused: true,
+          position: 52_000,
+          duration: 215_000,
+          context: { uri: 'spotify:album:album-1' },
+          track_window: {
+            current_track: {
+              id: 'track-1',
+              uri: 'spotify:track:track-1',
+              type: 'track',
+              media_type: 'audio',
+              name: 'Midnight Signal',
+              duration_ms: 215_000,
+              artists: [{ id: 'artist-1', uri: 'spotify:artist:artist-1', name: 'The Oscillators' }],
+              album: {
+                name: 'Test Patterns',
+                uri: 'spotify:album:album-1',
+                images: [{ url: `${baseUrl}/art/album-1-640.svg`, width: 640, height: 640 }],
+              },
+            },
+            next_tracks: [],
+            previous_tracks: [],
+          },
+        });
+      }, fake.baseUrl);
+
+      // Simulate returning to PWA after > 60 minutes (token expired on Spotify and locally).
+      fake.revokeAccessToken(initialToken);
+      const transfersBefore = fake.transferRequests.length;
+      await page.evaluate(() => {
+        const s = JSON.parse(localStorage.getItem('tonspur_session') || '{}');
+        s.expiresAt = Date.now() - 60_000;
+        localStorage.setItem('tonspur_session', JSON.stringify(s));
+        document.dispatchEvent(new Event('visibilitychange'));
+      });
+
+      await page.waitForFunction(
+        () => (window as any).__fakeSpotifyPlayer?.deviceId === 'fake-device-2',
+        undefined,
+        { timeout: 3000 },
+      );
+      await page.waitForTimeout(150);
+
+      // No autoplay, no device hijack, single token refresh!
+      expect(fake.refreshCount).toBe(1);
+      expect(fake.playRequests).toHaveLength(0);
+      expect(fake.transferRequests).toHaveLength(transfersBefore);
+      const newToken = await page.evaluate(() => (window as any).__fakeSpotifyPlayer.lastToken);
+      expect(newToken).not.toBe(initialToken);
+
+      // Tapping Play activates fake-device-2 synchronously and resumes the track at 0:52!
+      await page.click('#play-pause-btn');
+      await waitForCondition(() => fake.playRequests.length >= 1);
+      expect(fake.playRequests[0]).toMatchObject({
+        deviceId: 'fake-device-2',
+        token: newToken,
+        body: {
+          context_uri: 'spotify:album:album-1',
+          offset: { uri: 'spotify:track:track-1' },
+          position_ms: 52_000,
+        },
+      });
+      expect(await page.evaluate(() => (window as any).__fakeSpotifyPlayer.activated)).toBe(true);
+    } finally {
+      await context.close();
+    }
+  });
 });

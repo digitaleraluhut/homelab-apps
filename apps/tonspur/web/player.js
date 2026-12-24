@@ -2,7 +2,15 @@
 // Reference: https://developer.spotify.com/documentation/web-playback-sdk/reference
 
 import { checkPlaybackTrack, isPlayableAudioEpisode } from './filter.js';
-import { getValidAccessToken } from './pkce.js';
+import {
+  AuthError,
+  RESUME_REFRESH_BUFFER_MS,
+  TransientAuthError,
+  getValidAccessToken,
+  isSessionExpiring,
+  loadSession,
+  refreshAccessToken,
+} from './pkce.js';
 import { isDeviceNotFoundError } from './spotify.js';
 
 let sdkPromise = null;
@@ -52,6 +60,54 @@ const TRACK_END_WINDOW_MS = 3000;
 const DEFAULT_READY_TIMEOUT_MS = 10_000;
 const DEFAULT_STATE_CHECK_TIMEOUT_MS = 1_500;
 const MAX_PERSISTED_QUEUE_URIS = 200;
+// Spotify's embedded SDK hardcodes a 3540s (59 min) token cache from getOAuthToken time.
+const SDK_TOKEN_MAX_AGE_MS = 55 * 60_000;
+const DEFAULT_MAX_ERROR_RECOVERIES = 2;
+const DEFAULT_ERROR_RECOVERY_WINDOW_MS = 60_000;
+
+export function isRecoverableSdkError(eventName, message = '') {
+  if (eventName === 'playback_error') return true;
+  if (eventName === 'authentication_error') {
+    return !/invalid token scopes/i.test(String(message || ''));
+  }
+  return false;
+}
+
+function reloadSdkIfIframePresent(sdkUrl) {
+  if (typeof document === 'undefined' || typeof document.querySelectorAll !== 'function') {
+    return null;
+  }
+  const iframes = [...document.querySelectorAll('iframe[src^="https://sdk.scdn.co/"]')];
+  if (iframes.length === 0) {
+    return null;
+  }
+  for (const frame of iframes) {
+    try {
+      frame.remove();
+    } catch {
+      // ignore DOM cleanup errors
+    }
+  }
+  for (const script of [...document.querySelectorAll('script[src]')]) {
+    const src = script.getAttribute('src') || '';
+    if (src === sdkUrl || src.startsWith('https://sdk.scdn.co/')) {
+      try {
+        script.remove();
+      } catch {
+        // ignore DOM cleanup errors
+      }
+    }
+  }
+  sdkPromise = null;
+  if (typeof window !== 'undefined') {
+    try {
+      window.Spotify = undefined;
+    } catch {
+      // ignore read-only window.Spotify
+    }
+  }
+  return loadSdk(sdkUrl);
+}
 
 export const LAST_PLAYBACK_STORAGE_KEY = 'tonspur_last_playback';
 export const AUTOPLAY_RETRY_HINT = 'Wiedergabe wurde vom Browser blockiert. Nochmal auf Play tippen.';
@@ -454,6 +510,55 @@ export function createPlayerController(config, callbacks = {}) {
   let pendingReady = null;
   let playerActivated = false;
   let initialized = false;
+  let lastProvidedToken = null;
+  let lastProvidedTokenAt = 0;
+
+  async function ensureFreshSdkToken({
+    force = false,
+    failedToken = null,
+    bufferMs = undefined,
+    fallbackOnTransient = false,
+  } = {}) {
+    const session = loadSession();
+    if (!session) return null;
+
+    const expiring = isSessionExpiring(session, bufferMs);
+    const alreadyRotated = Boolean(failedToken && session.accessToken !== failedToken && !expiring);
+    if (alreadyRotated) {
+      return session.accessToken;
+    }
+
+    const sameAsPrevious = Boolean(failedToken && session.accessToken === failedToken);
+    if (force || expiring || sameAsPrevious) {
+      try {
+        const refreshed = await refreshAccessToken(config, {
+          failedToken: failedToken || (force ? session.accessToken : null),
+          onlyIfExpiring: !(force || sameAsPrevious),
+          ...(typeof bufferMs === 'number' ? { bufferMs } : {}),
+        });
+        return refreshed.accessToken;
+      } catch (err) {
+        if (fallbackOnTransient && err instanceof TransientAuthError && !expiring) {
+          return session.accessToken;
+        }
+        throw err;
+      }
+    }
+
+    return getValidAccessToken(config);
+  }
+
+  function isTokenStale(bufferMs = RESUME_REFRESH_BUFFER_MS) {
+    if (!player || !lastProvidedToken) return false;
+    const session = loadSession();
+    if (!session) return false;
+    if (session.accessToken !== lastProvidedToken) return true;
+    if (isSessionExpiring(session, bufferMs)) return true;
+    if (lastProvidedTokenAt > 0 && Date.now() - lastProvidedTokenAt >= SDK_TOKEN_MAX_AGE_MS) {
+      return true;
+    }
+    return false;
+  }
 
   function cancelPendingAdvance() {
     if (pendingAdvanceTimer !== null) {
@@ -576,22 +681,52 @@ export function createPlayerController(config, callbacks = {}) {
     activeListeners.push([event, wrapped]);
   }
 
-  function createPlayerInstance(Spotify, reason = 'init') {
+  function createPlayerInstance(Spotify, reason = 'init', { forceTokenRefresh = false } = {}) {
     teardownPlayer({ cancelError: new Error('Player reconnecting.') });
     const generation = playerGeneration;
     let hasEmittedReady = false;
+    let shouldForceFresh = Boolean(forceTokenRefresh);
+    let instanceProvidedToken = null;
 
     const instance = new Spotify.Player({
       name: 'Tonspur Web Player',
       getOAuthToken: (cb) => {
-        getValidAccessToken(config)
+        if (generation !== playerGeneration || instance !== player) return;
+        const previousToken = instanceProvidedToken || lastProvidedToken;
+        // Spotify's embedded Transport throws TRANSPORT_STALE_TOKEN if getOAuthToken returns
+        // the same token string twice. Always refresh when re-requested on the same instance
+        // or when recovering from a token/playback error; on non-error reconnects, still prefer
+        // a fresh token but fall back if /api/token is transiently unreachable while valid.
+        const strictForce = Boolean(shouldForceFresh || instanceProvidedToken);
+        const wantFresh = Boolean(strictForce || lastProvidedToken);
+        shouldForceFresh = false;
+        ensureFreshSdkToken({
+          force: wantFresh,
+          failedToken: previousToken,
+          fallbackOnTransient: !strictForce,
+        })
           .then((token) => {
             if (generation !== playerGeneration || instance !== player) return;
-            if (token) cb(token);
+            if (token) {
+              instanceProvidedToken = token;
+              lastProvidedToken = token;
+              lastProvidedTokenAt = Date.now();
+              cb(token);
+            }
           })
           .catch((err) => {
             if (generation !== playerGeneration || instance !== player) return;
-            callbacks.onError?.(err.message);
+            if (pendingReady && pendingReady.generation === generation) {
+              teardownPlayer({ cancelError: err instanceof Error ? err : new Error(String(err)) });
+              return;
+            }
+            if (err instanceof AuthError || err instanceof TransientAuthError) {
+              if (typeof callbacks.onAuthFailure === 'function') {
+                callbacks.onAuthFailure(err);
+                return;
+              }
+            }
+            callbacks.onError?.(err?.message || String(err));
           });
       },
       volume: 1,
@@ -733,10 +868,25 @@ export function createPlayerController(config, callbacks = {}) {
       'account_error',
       'playback_error',
     ]) {
-      addInstanceListener(instance, generation, errEvent, ({ message }) => {
-        const msg = `${errEvent}: ${message}`;
-        if (errEvent !== 'playback_error' && pendingReady && pendingReady.generation === generation) {
+      addInstanceListener(instance, generation, errEvent, ({ message } = {}) => {
+        const safeMessage = typeof message === 'string' && message ? message : errEvent;
+        const msg = `${errEvent}: ${safeMessage}`;
+        if (pendingReady && pendingReady.generation === generation) {
           teardownPlayer({ cancelError: new Error(msg) });
+          return;
+        }
+        if (errEvent === 'playback_error' && blockedByKillSwitch) {
+          return;
+        }
+        if (
+          isRecoverableSdkError(errEvent, safeMessage) &&
+          typeof callbacks.onRecoverableError === 'function'
+        ) {
+          callbacks.onRecoverableError({
+            type: errEvent,
+            message: safeMessage,
+            formatted: msg,
+          });
           return;
         }
         callbacks.onError?.(msg);
@@ -758,7 +908,13 @@ export function createPlayerController(config, callbacks = {}) {
     }
   }
 
-  function reconnect({ timeoutMs, activate = false, reason = 'reconnect' } = {}) {
+  function reconnect({
+    timeoutMs,
+    activate = false,
+    reason = 'reconnect',
+    forceTokenRefresh = false,
+    reloadSdk = false,
+  } = {}) {
     if (inFlightReconnect) {
       if (activate && player) {
         activateElement();
@@ -773,9 +929,11 @@ export function createPlayerController(config, callbacks = {}) {
           ? callbacks.readyTimeoutMs
           : DEFAULT_READY_TIMEOUT_MS;
 
-    const startOnSdk = (Spotify) => {
+    const startOnSdk = (Spotify, { tokenAlreadyRefreshed = false } = {}) => {
       initialized = true;
-      const { instance, generation } = createPlayerInstance(Spotify, reason);
+      const { instance, generation } = createPlayerInstance(Spotify, reason, {
+        forceTokenRefresh: !tokenAlreadyRefreshed && forceTokenRefresh,
+      });
       // When invoked inside a user gesture and the SDK is already loaded, activate the newly
       // created player synchronously before awaiting connect()/ready (required on iOS Safari).
       if (activate) {
@@ -823,10 +981,46 @@ export function createPlayerController(config, callbacks = {}) {
       return readyPromise;
     };
 
-    const loadedSdk = getLoadedSdk();
-    const rawPromise = loadedSdk
-      ? startOnSdk(loadedSdk)
-      : loadSdk(config.sdkUrl).then((Spotify) => startOnSdk(Spotify));
+    let rawPromise;
+    if (!activate) {
+      // Tear down immediately so no late events or transport calls hit the broken player while
+      // refreshing the token or reloading the SDK iframe.
+      teardownPlayer({ cancelError: new Error('Player reconnecting.') });
+      const startGen = playerGeneration;
+      const prepToken =
+        forceTokenRefresh && loadSession()
+          ? ensureFreshSdkToken({ force: true, failedToken: lastProvidedToken })
+          : Promise.resolve(null);
+      rawPromise = prepToken.then((refreshedToken) => {
+        if (startGen !== playerGeneration) {
+          throw new Error('Player disconnected.');
+        }
+        const startOpts = { tokenAlreadyRefreshed: Boolean(refreshedToken) };
+        const reloaded = reloadSdk ? reloadSdkIfIframePresent(config.sdkUrl) : null;
+        if (reloaded) {
+          return reloaded.then((Spotify) => {
+            if (startGen !== playerGeneration) {
+              throw new Error('Player disconnected.');
+            }
+            return startOnSdk(Spotify, startOpts);
+          });
+        }
+        const loadedSdk = getLoadedSdk();
+        return loadedSdk
+          ? startOnSdk(loadedSdk, startOpts)
+          : loadSdk(config.sdkUrl).then((Spotify) => {
+              if (startGen !== playerGeneration) {
+                throw new Error('Player disconnected.');
+              }
+              return startOnSdk(Spotify, startOpts);
+            });
+      });
+    } else {
+      const loadedSdk = getLoadedSdk();
+      rawPromise = loadedSdk
+        ? startOnSdk(loadedSdk)
+        : loadSdk(config.sdkUrl).then((Spotify) => startOnSdk(Spotify));
+    }
 
     const tracked = rawPromise.finally(() => {
       if (inFlightReconnect === tracked) {
@@ -886,6 +1080,11 @@ export function createPlayerController(config, callbacks = {}) {
     },
     isActivated() {
       return Boolean(player && playerActivated);
+    },
+    isTokenStale,
+    invalidate({ cancelError = null } = {}) {
+      inFlightReconnect = null;
+      teardownPlayer({ cancelError });
     },
     activateElement,
     notePlaybackRequest() {
@@ -999,6 +1198,8 @@ export function createPlayerController(config, callbacks = {}) {
       inFlightReconnect = null;
       userPaused = false;
       blockedByKillSwitch = false;
+      lastProvidedToken = null;
+      lastProvidedTokenAt = 0;
       teardownPlayer({ cancelError: new Error('Player disconnected.') });
     },
   };
@@ -1009,11 +1210,17 @@ export function createDeviceRecoveryCoordinator({
   getDevices,
   transferPlayback,
   onStatusChange,
+  onRecovered,
+  onRecoveryFailed,
+  maxErrorRecoveries = DEFAULT_MAX_ERROR_RECOVERIES,
+  errorRecoveryWindowMs = DEFAULT_ERROR_RECOVERY_WINDOW_MS,
 }) {
   let lastTransferredDeviceId = null;
   let inFlightTransfer = null;
   let inFlightRecovery = null;
   let inFlightResumeCheck = null;
+  let errorRecoveryCount = 0;
+  let lastErrorRecoveryAt = 0;
   let disposed = false;
 
   async function ensureTransferred(deviceId, { play = false, allowReconnect = false } = {}) {
@@ -1066,7 +1273,10 @@ export function createDeviceRecoveryCoordinator({
     return promise;
   }
 
-  function recoverDevice(staleDeviceId = null, { activate = false, transfer = true, reason = 'recovery' } = {}) {
+  function recoverDevice(
+    staleDeviceId = null,
+    { activate = false, transfer = true, reason = 'recovery', forceTokenRefresh = false, reloadSdk = false } = {},
+  ) {
     if (disposed) {
       return Promise.reject(new Error('Player disconnected.'));
     }
@@ -1105,7 +1315,12 @@ export function createDeviceRecoveryCoordinator({
     onStatusChange?.('Reconnecting player...', false);
     const run = async () => {
       try {
-        const newDeviceId = await playerCtrl.reconnect({ activate, reason });
+        const newDeviceId = await playerCtrl.reconnect({
+          activate,
+          reason,
+          forceTokenRefresh,
+          reloadSdk,
+        });
         if (disposed) {
           throw new Error('Player disconnected.');
         }
@@ -1166,11 +1381,13 @@ export function createDeviceRecoveryCoordinator({
     }
 
     let deviceId = playerCtrl.getDeviceId();
-    if (!deviceId || playerCtrl.isReconnecting() || inFlightRecovery) {
+    const needsTokenRebuild = Boolean(!playerCtrl.isActivelyPlaying() && playerCtrl.isTokenStale?.());
+    if (!deviceId || playerCtrl.isReconnecting() || inFlightRecovery || needsTokenRebuild) {
       deviceId = await recoverDevice(null, {
         activate,
         transfer: requireTransferOnRecovery,
         reason: 'recovery',
+        forceTokenRefresh: needsTokenRebuild,
       });
       return commandFn(deviceId, { isRetry: false, reconnected: true });
     }
@@ -1215,8 +1432,28 @@ export function createDeviceRecoveryCoordinator({
 
         const deviceId = playerCtrl.getDeviceId();
         if (!deviceId) {
-          await recoverDevice(null, { activate: false, transfer: false, reason: 'resume' });
+          await recoverDevice(null, {
+            activate: false,
+            transfer: false,
+            reason: 'resume',
+            forceTokenRefresh: Boolean(playerCtrl.isTokenStale?.()),
+            reloadSdk: true,
+          });
           return { action: 'reconnected', reason: 'no-device-id' };
+        }
+
+        if (playerCtrl.isTokenStale?.()) {
+          if (playerCtrl.isActivelyPlaying()) {
+            return { action: 'none', reason: 'local-playing' };
+          }
+          await recoverDevice(deviceId, {
+            activate: false,
+            transfer: false,
+            reason: 'resume',
+            forceTokenRefresh: true,
+            reloadSdk: true,
+          });
+          return { action: 'reconnected', reason: 'token-expired' };
         }
 
         if (typeof getDevices !== 'function') {
@@ -1235,7 +1472,7 @@ export function createDeviceRecoveryCoordinator({
         }
 
         const stillRegistered = devicesRes.devices.some((d) => d && d.id === deviceId);
-        if (stillRegistered) {
+        if (stillRegistered && !playerCtrl.isTokenStale?.()) {
           return { action: 'none', reason: 'device-present' };
         }
 
@@ -1244,8 +1481,15 @@ export function createDeviceRecoveryCoordinator({
           return { action: 'none', reason: 'local-playing' };
         }
 
-        await recoverDevice(deviceId, { activate: false, transfer: false, reason: 'resume' });
-        return { action: 'reconnected', reason: 'device-missing' };
+        const tokenRotated = stillRegistered && Boolean(playerCtrl.isTokenStale?.());
+        await recoverDevice(deviceId, {
+          activate: false,
+          transfer: false,
+          reason: 'resume',
+          forceTokenRefresh: tokenRotated,
+          reloadSdk: tokenRotated,
+        });
+        return { action: 'reconnected', reason: tokenRotated ? 'token-expired' : 'device-missing' };
       } catch (err) {
         return { action: 'failed', error: err };
       }
@@ -1260,10 +1504,76 @@ export function createDeviceRecoveryCoordinator({
     return promise;
   }
 
+  async function recoverFromPlayerError({ type = 'playback_error', message = '', formatted = '' } = {}) {
+    if (disposed) {
+      return { action: 'none', reason: 'disposed' };
+    }
+    const label = formatted || (message ? `${type}: ${message}` : type);
+
+    if (inFlightRecovery) {
+      try {
+        const deviceId = await inFlightRecovery.promise;
+        return { action: 'reconnected', deviceId, coalesced: true };
+      } catch (err) {
+        return { action: 'failed', error: err, coalesced: true };
+      }
+    }
+
+    const now = Date.now();
+    if (lastErrorRecoveryAt > 0 && now - lastErrorRecoveryAt >= errorRecoveryWindowMs) {
+      errorRecoveryCount = 0;
+    }
+
+    if (errorRecoveryCount >= maxErrorRecoveries) {
+      playerCtrl.invalidate?.({ cancelError: new Error(label) });
+      lastTransferredDeviceId = null;
+      inFlightTransfer = null;
+      onStatusChange?.('Player error', true);
+      onRecoveryFailed?.({
+        type,
+        message: message || type,
+        formatted: label,
+        exhausted: true,
+      });
+      return { action: 'exhausted' };
+    }
+
+    errorRecoveryCount += 1;
+    lastErrorRecoveryAt = now;
+    try {
+      const deviceId = await recoverDevice(null, {
+        activate: false,
+        transfer: false,
+        reason: 'error-recovery',
+        forceTokenRefresh: true,
+        reloadSdk: true,
+      });
+      if (!disposed) {
+        onRecovered?.({ type, deviceId });
+      }
+      return { action: 'reconnected', deviceId };
+    } catch (err) {
+      if (!disposed) {
+        onRecoveryFailed?.({
+          type,
+          message: message || type,
+          formatted: label,
+          error: err,
+          exhausted: false,
+        });
+      }
+      return { action: 'failed', error: err };
+    }
+  }
+
   return {
     markNotReady() {
       lastTransferredDeviceId = null;
       inFlightTransfer = null;
+    },
+    noteHealthyPlayback() {
+      errorRecoveryCount = 0;
+      lastErrorRecoveryAt = 0;
     },
     dispose() {
       disposed = true;
@@ -1271,9 +1581,12 @@ export function createDeviceRecoveryCoordinator({
       inFlightTransfer = null;
       inFlightRecovery = null;
       inFlightResumeCheck = null;
+      errorRecoveryCount = 0;
+      lastErrorRecoveryAt = 0;
     },
     ensureTransferred,
     recoverDevice,
+    recoverFromPlayerError,
     ensureDevice,
     executeWithDeviceRecovery,
     checkConnectionOnResume,

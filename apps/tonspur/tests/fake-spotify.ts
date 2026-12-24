@@ -72,6 +72,7 @@ export interface FakeSpotifyServer {
   alwaysDeviceNotFound: boolean;
   externalActiveDevice: FakeExternalDevice | null;
   serverPlaybackState: Record<string, unknown> | null;
+  revokeAccessToken(token: string): void;
   reset(): void;
   close(): Promise<void>;
 }
@@ -128,6 +129,7 @@ const FAKE_SDK_SCRIPT = `(() => {
     previouses: 0,
     seeks: [],
     volumes: [],
+    tokens: [],
     playerOptions: null,
   });
 
@@ -136,6 +138,7 @@ const FAKE_SDK_SCRIPT = `(() => {
       this.options = options;
       this.instanceIndex = ++log.instancesCreated;
       this.deviceId = null;
+      this.lastToken = null;
       this.activated = false;
       this.disconnected = false;
       log.playerOptions = {
@@ -185,11 +188,22 @@ const FAKE_SDK_SCRIPT = `(() => {
       }
       await new Promise((resolve) => {
         if (typeof this.options?.getOAuthToken === 'function') {
-          this.options.getOAuthToken(() => resolve());
+          this.options.getOAuthToken((token) => {
+            this.lastToken = token;
+            log.tokens.push({ instanceIndex: this.instanceIndex, token });
+            resolve();
+          });
         } else {
           resolve();
         }
       });
+      if (behavior.emitAuthErrorOnConnect && !this.disconnected) {
+        setTimeout(() => {
+          if (this.disconnected) return;
+          this.emit('authentication_error', { message: behavior.emitAuthErrorOnConnect });
+        }, 0);
+        return true;
+      }
       if (behavior.neverEmitReady || this.disconnected) {
         return true;
       }
@@ -198,8 +212,29 @@ const FAKE_SDK_SCRIPT = `(() => {
         if (this.disconnected) return;
         this.deviceId = nextDeviceId;
         this.emit('ready', { device_id: nextDeviceId });
+        if (behavior.emitAfterReady && !this.disconnected) {
+          const { event, payload } = behavior.emitAfterReady;
+          setTimeout(() => {
+            if (this.disconnected) return;
+            this.emit(event, payload);
+          }, 0);
+        }
       }, 0);
       return true;
+    }
+
+    requestTokenRefresh() {
+      return new Promise((resolve) => {
+        if (typeof this.options?.getOAuthToken === 'function') {
+          this.options.getOAuthToken((token) => {
+            this.lastToken = token;
+            log.tokens.push({ instanceIndex: this.instanceIndex, token });
+            resolve(token);
+          });
+        } else {
+          resolve(null);
+        }
+      });
     }
 
     disconnect() {
@@ -1259,6 +1294,9 @@ export async function startFakeSpotify(): Promise<FakeSpotifyServer> {
     },
     set serverPlaybackState(v: Record<string, unknown> | null) {
       state.serverPlaybackState = v;
+    },
+    revokeAccessToken(token: string) {
+      validAccessTokens.delete(token);
     },
     reset() {
       pendingCodes.clear();
