@@ -1,5 +1,5 @@
 name: tonspur
-description: tonspur deployment — audio-only Spotify web player (PKCE + Web Playback SDK), served from nginx-unprivileged, on homelab k8s
+description: tonspur deployment — audio-only Spotify web player (PKCE + Web Playback SDK), image from mrsimpson/tonspur, on homelab k8s
 runtime:
   name: nodejs
   options:
@@ -11,4 +11,6 @@ config:
   tonspur:homelabStack:
     type: string
   tonspur:spotifyClientId:
+    type: string
+  tonspur:webImage:
     type: string

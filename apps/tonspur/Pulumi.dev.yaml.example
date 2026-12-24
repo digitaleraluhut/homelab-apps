@@ -2,9 +2,10 @@ config:
   tonspur:homelabStack: <pulumi-org>/homelab/dev
   # Client ID from https://developer.spotify.com/dashboard (PKCE uses no client secret).
   tonspur:spotifyClientId: <spotify-client-id>
+  # The app image, built in https://github.com/mrsimpson/tonspur.
+  tonspur:webImage: ghcr.io/mrsimpson/tonspur:1.0.2@sha256:2995bc1064fec7652f83c10cda5e4a48baa5756ed6411861d93bbdf1686fdaa8
   # Optional overrides (defaults in src/index.ts):
   # tonspur:domainPrefix: tonspur
-  # tonspur:nginxImage: docker.io/nginxinc/nginx-unprivileged:1.31.7-alpine@sha256:b5047b9b76845eac124358373c6852377c52e4b05834a47647e955dd91cb8f1e
   # tonspur:accountsBase: https://accounts.spotify.com
   # tonspur:apiBase: https://api.spotify.com/v1
   # tonspur:sdkUrl: https://sdk.scdn.co/spotify-player.js
