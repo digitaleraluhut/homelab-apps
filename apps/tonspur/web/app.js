@@ -960,6 +960,14 @@ function resetNpSubtitleScroll() {
   updateNpSubtitleFade();
 }
 
+function syncModalNoticesHeight() {
+  const height =
+    isNowPlayingOpen && els.notices && els.notices.childElementCount > 0
+      ? Math.ceil(els.notices.getBoundingClientRect().height)
+      : 0;
+  document.documentElement.style.setProperty('--modal-notices-height', `${height}px`);
+}
+
 function openNowPlayingView() {
   if (isNowPlayingOpen || els.playerBar.hidden) return;
   const active = document.activeElement;
@@ -974,6 +982,7 @@ function openNowPlayingView() {
   updateNpSubtitleFade();
   els.nowPlayingTrigger.setAttribute('aria-expanded', 'true');
   document.body.classList.add('modal-open');
+  syncModalNoticesHeight();
   nowPlayingHistoryPushed = true;
   window.history.pushState({ ...(window.history.state || {}), tonspurNowPlaying: true }, '');
   els.npCloseBtn.focus();
@@ -991,6 +1000,7 @@ function closeNowPlayingView({ fromPopstate = false, restoreFocus = true } = {})
   els.nowPlayingDialog.hidden = true;
   els.nowPlayingTrigger.setAttribute('aria-expanded', 'false');
   document.body.classList.remove('modal-open');
+  syncModalNoticesHeight();
 
   if (nowPlayingHistoryPushed && !fromPopstate) {
     nowPlayingHistoryPushed = false;
@@ -2012,9 +2022,10 @@ function bindEvents() {
   });
 
   const MINI_BAR_EXCLUDED_SELECTOR =
-    'button:not(#now-playing-trigger), a[href], input, select, textarea, label, .progress-row';
+    'button:not(#now-playing-trigger), a[href], input, select, textarea, label, .progress-row, .transport';
   const MINI_SLIDER_GUARD_Y = 16;
   const MINI_SLIDER_GUARD_X = 12;
+  const MINI_TRANSPORT_GUARD = 12;
   const MINI_SCRUB_CLICK_SUPPRESS_MS = 400;
   let lastMiniScrubAt = 0;
   let miniPointerStartedExcluded = false;
@@ -2033,10 +2044,27 @@ function bindEvents() {
     return clientX >= left && clientX <= right && clientY >= top && clientY <= bottom;
   };
 
+  const isPointNearMiniTransport = (clientX, clientY) => {
+    const transport = els.playPauseBtn?.closest('.transport');
+    if (!transport || !Number.isFinite(clientX) || !Number.isFinite(clientY)) return false;
+    const rect = transport.getBoundingClientRect();
+    if (rect.width <= 0 && rect.height <= 0) return false;
+    return (
+      clientX >= rect.left - MINI_TRANSPORT_GUARD &&
+      clientX <= rect.right + MINI_TRANSPORT_GUARD &&
+      clientY >= rect.top - MINI_TRANSPORT_GUARD &&
+      clientY <= rect.bottom + MINI_TRANSPORT_GUARD
+    );
+  };
+
   const isExcludedMiniBarInteraction = (target, clientX, clientY, { isPointer = true } = {}) => {
     const el = target instanceof Element ? target : null;
     if (el?.closest(MINI_BAR_EXCLUDED_SELECTOR)) return true;
-    if (isPointer && !el?.closest('#now-playing-trigger, #now-art') && isPointNearMiniSlider(clientX, clientY)) {
+    if (
+      isPointer &&
+      !el?.closest('#now-playing-trigger, #now-art') &&
+      (isPointNearMiniSlider(clientX, clientY) || isPointNearMiniTransport(clientX, clientY))
+    ) {
       return true;
     }
     return false;
@@ -2270,7 +2298,16 @@ function bindEvents() {
     e.target.scrollIntoView({ block: 'nearest', inline: 'nearest' });
     updateNpSubtitleFade();
   });
-  window.addEventListener('resize', updateNpSubtitleFade);
+  window.addEventListener('resize', () => {
+    updateNpSubtitleFade();
+    syncModalNoticesHeight();
+  });
+  if (typeof ResizeObserver === 'function' && els.notices) {
+    new ResizeObserver(syncModalNoticesHeight).observe(els.notices);
+  }
+  if (typeof MutationObserver === 'function' && els.notices) {
+    new MutationObserver(syncModalNoticesHeight).observe(els.notices, { childList: true });
+  }
 
   els.playPauseBtn.addEventListener('click', handleTogglePlay);
   els.prevBtn.addEventListener('click', handlePreviousTrack);
