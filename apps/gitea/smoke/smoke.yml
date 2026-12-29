@@ -1,26 +1,80 @@
 # Platform smoke test: run by the Job gitea-platform-smoke in repository ci-smoke/platform-smoke.
+# Also the example for projects: build an image without a daemon, push it to Gitea's registry and
+# deploy it into the project's namespace with the secrets the project sync wrote.
 name: smoke
 on: [push]
 jobs:
-  build:
+  build-and-deploy:
     runs-on: node-24
+    env:
+      REGISTRY: ${{ secrets.REGISTRY }}
+      REGISTRY_USER: ${{ secrets.REGISTRY_USER }}
+      REGISTRY_TOKEN: ${{ secrets.REGISTRY_TOKEN }}
+      PULL_REGISTRY: ${{ secrets.PULL_REGISTRY }}
+      KUBE_SERVER: ${{ secrets.KUBE_SERVER }}
+      KUBE_NAMESPACE: ${{ secrets.KUBE_NAMESPACE }}
+      KUBE_TOKEN: ${{ secrets.KUBE_TOKEN }}
+      KUBE_CA: ${{ secrets.KUBE_CA }}
     steps:
       - uses: actions/checkout@v4
-      - name: a job pod runs node
-        run: node -e "console.log('node', process.version, 'uid', process.getuid())"
-      - name: an image without a daemon (crane), pushed to Gitea's registry
-        env:
-          REGISTRY: gitea.gitea.svc.cluster.local
-          REGISTRY_TOKEN: ${{ secrets.REGISTRY_TOKEN }}
+      - name: tools (crane, kubectl; checksums pinned)
+        run: |
+          set -eu
+          mkdir -p /tmp/bin && cd /tmp/bin
+          curl -fsSLo crane.tgz https://github.com/google/go-containerregistry/releases/download/v0.22.1/go-containerregistry_Linux_x86_64.tar.gz
+          echo "0ab7a1d6932a213aed964ce97666c3077fe691c8606413674a8b3e0b9ec4cda0  crane.tgz" | sha256sum -c -
+          tar xzf crane.tgz crane && rm crane.tgz
+          curl -fsSLo kubectl https://dl.k8s.io/release/v1.34.3/bin/linux/amd64/kubectl
+          echo "ab60ca5f0fd60c1eb81b52909e67060e3ba0bd27e55a8ac147cbc2172ff14212  kubectl" | sha256sum -c -
+          chmod +x kubectl
+      - name: build and push the image (no daemon)
         run: |
           set -eu
           cd /tmp
-          curl -fsSLo crane.tgz https://github.com/google/go-containerregistry/releases/download/v0.22.1/go-containerregistry_Linux_x86_64.tar.gz
-          echo "0ab7a1d6932a213aed964ce97666c3077fe691c8606413674a8b3e0b9ec4cda0  crane.tgz" | sha256sum -c -
-          tar xzf crane.tgz crane
           mkdir -p layer/srv && echo "hello from ${GITHUB_REPOSITORY} ${GITHUB_SHA}" > layer/srv/index.html
           tar -C layer -cf layer.tar .
-          ./crane auth login "$REGISTRY" -u ci-smoke -p "$REGISTRY_TOKEN"
-          ./crane --insecure append -b docker.io/library/busybox:1.37 -f layer.tar -t "$REGISTRY/ci-smoke/hello:smoke"
-          ./crane --insecure manifest "$REGISTRY/ci-smoke/hello:smoke" | head -c 300; echo
-          echo "SMOKE IMAGE PUSHED"
+          /tmp/bin/crane auth login "$REGISTRY" -u "$REGISTRY_USER" -p "$REGISTRY_TOKEN"
+          /tmp/bin/crane --insecure append -b docker.io/library/busybox:1.37 -f layer.tar -t "$REGISTRY/$REGISTRY_USER/hello:$GITHUB_SHA"
+      - name: deploy into the project namespace and check it answers
+        run: |
+          set -eu
+          cd /tmp
+          echo "$KUBE_CA" | base64 -d > ca.crt
+          k() { /tmp/bin/kubectl --server="$KUBE_SERVER" --certificate-authority=ca.crt --token="$KUBE_TOKEN" -n "$KUBE_NAMESPACE" "$@"; }
+          IMAGE="$PULL_REGISTRY/$REGISTRY_USER/hello:$GITHUB_SHA"
+          k apply -f - <<YAML
+          apiVersion: apps/v1
+          kind: Deployment
+          metadata: {name: hello}
+          spec:
+            replicas: 1
+            selector: {matchLabels: {app: hello}}
+            template:
+              metadata: {labels: {app: hello}}
+              spec:
+                imagePullSecrets: [{name: gitea-pull}]
+                automountServiceAccountToken: false
+                securityContext: {runAsNonRoot: true, runAsUser: 1000, runAsGroup: 1000, seccompProfile: {type: RuntimeDefault}}
+                containers:
+                  - name: hello
+                    image: $IMAGE
+                    command: [httpd, -f, -p, "8080", -h, /srv]
+                    ports: [{containerPort: 8080}]
+                    resources: {requests: {cpu: 10m, memory: 16Mi}, limits: {cpu: 100m, memory: 32Mi}}
+                    securityContext: {allowPrivilegeEscalation: false, capabilities: {drop: [ALL]}}
+          ---
+          apiVersion: v1
+          kind: Service
+          metadata: {name: hello}
+          spec:
+            selector: {app: hello}
+            ports: [{port: 80, targetPort: 8080}]
+          YAML
+          k rollout status deploy/hello --timeout=300s
+          for i in 1 2 3 4 5 6; do
+            if curl -fsS "http://hello.$KUBE_NAMESPACE.svc.cluster.local/" | tee /dev/stderr | grep -q "$GITHUB_SHA"; then
+              echo "SMOKE DEPLOYED"; exit 0
+            fi
+            sleep 5
+          done
+          echo "the deployed app did not answer with this commit"; exit 1

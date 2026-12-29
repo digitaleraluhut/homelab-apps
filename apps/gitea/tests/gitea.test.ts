@@ -204,10 +204,28 @@ describe('platform smoke test', () => {
     expect(job.spec.backoffLimit).toBe(0);
   });
 
-  it('runs the workflow on the node-24 runner label and pushes to the in-cluster registry', () => {
+  it('runs the workflow on the node-24 runner label, with the secrets the project sync writes', () => {
     expect(cm.data['smoke.yml']).toContain('runs-on: node-24');
-    expect(cm.data['smoke.yml']).toContain('REGISTRY: gitea.gitea.svc.cluster.local');
-    expect(cm.data['smoke.sh']).not.toMatch(/--admin/); // the test user is no admin
+    const secrets = ['REGISTRY', 'REGISTRY_USER', 'REGISTRY_TOKEN', 'PULL_REGISTRY'];
+    secrets.push('KUBE_SERVER', 'KUBE_NAMESPACE', 'KUBE_TOKEN', 'KUBE_CA');
+    for (const s of secrets) {
+      expect(cm.data['smoke.yml']).toContain(`${s}: \${{ secrets.${s} }}`);
+    }
+    const create = cm.data['smoke.sh'].split('\n').find((l: string) => l.includes('admin user create'));
+    expect(create).not.toMatch(/--admin/); // the test user is no admin
+  });
+
+  it('builds, pushes and deploys, and checks the deployed app answers with its commit', () => {
+    expect(cm.data['smoke.yml']).toMatch(/crane --insecure append/);
+    expect(cm.data['smoke.yml']).toMatch(/rollout status deploy\/hello/);
+    expect(cm.data['smoke.yml']).toMatch(/imagePullSecrets: \[\{name: gitea-pull\}\]/);
+    expect(cm.data['smoke.sh']).toMatch(/sync_project platform-smoke/);
+  });
+
+  it('downloads its tools pinned by checksum', () => {
+    // kubectl v1.34.3 (the cluster's version): https://dl.k8s.io/release/v1.34.3/bin/linux/amd64/kubectl.sha256
+    expect(cm.data['smoke.yml']).toContain('ab60ca5f0fd60c1eb81b52909e67060e3ba0bd27e55a8ac147cbc2172ff14212  kubectl');
+    expect(cm.data['smoke.yml']).toContain('0ab7a1d6932a213aed964ce97666c3077fe691c8606413674a8b3e0b9ec4cda0  crane.tgz');
   });
 
   it('passes pod security restricted', () => {
@@ -215,5 +233,61 @@ describe('platform smoke test', () => {
       allowPrivilegeEscalation: false, capabilities: { drop: ['ALL'] }, runAsNonRoot: true,
       seccompProfile: { type: 'RuntimeDefault' },
     });
+  });
+});
+
+describe('projects that deploy into the cluster', () => {
+  const nsNamed = (n: string) => ofType('core/v1:Namespace').find((r) => r.inputs.metadata?.name === n)?.inputs;
+  const inNs = (type: string, n: string) => ofType(type).filter((r) => r.inputs.metadata?.namespace === n);
+
+  it('gives the smoke project namespace p-platform-smoke with pod security restricted', () => {
+    const ns = nsNamed('p-platform-smoke');
+    expect(ns.metadata.labels).toMatchObject({
+      'homelab/deployer': 'homelab-apps',
+      'pod-security.kubernetes.io/enforce': 'restricted',
+    });
+  });
+
+  it('binds only the deployer ClusterRole, to the project deployer and the sync account', () => {
+    const rbs = inNs('rbac.authorization.k8s.io/v1:RoleBinding', 'p-platform-smoke').map((r) => r.inputs);
+    for (const rb of rbs) {
+      expect(rb.roleRef).toMatchObject({ kind: 'ClusterRole', name: 'ci-access:homelab-apps:deployer' });
+    }
+    const subjects = rbs.flatMap((rb) => rb.subjects).map((s: any) => `${s.namespace}/${s.name}`).sort();
+    expect(subjects).toEqual(['ci-access/homelab-apps', 'gitea/project-sync', 'p-platform-smoke/deployer']);
+    expect(ofType('rbac.authorization.k8s.io/v1:ClusterRoleBinding')).toHaveLength(0);
+  });
+
+  it('creates a token Secret for the deployer ServiceAccount', () => {
+    const secrets = inNs('core/v1:Secret', 'p-platform-smoke');
+    const t = secrets.find((r) => r.inputs.metadata.name === 'deployer-token')!.inputs;
+    expect(t.type).toBe('kubernetes.io/service-account-token');
+    expect(t.metadata.annotations['kubernetes.io/service-account.name']).toBe('deployer');
+  });
+
+  it('syncs with a Job that ships projects/ and lists every project', () => {
+    const { readFileSync } = require('node:fs');
+    const cm = ofType('core/v1:ConfigMap').find((c) => c.name === 'gitea-projects')!.inputs;
+    for (const f of ['sync.sh', 'sync-all.sh']) {
+      expect(cm.data[f]).toBe(readFileSync(path.join(__dirname, '..', 'projects', f), 'utf8'));
+    }
+    expect(cm.data['projects.txt']).toContain('platform-smoke ci-smoke/platform-smoke\n');
+    const job = ofType('batch/v1:Job').find((j) => j.name === 'gitea-project-sync')!.inputs;
+    expect(job.metadata.name).toBe(cm.metadata.name.replace('gitea-projects', 'gitea-project-sync'));
+    expect(job.spec.template.spec.serviceAccountName).toBe('project-sync');
+    expect(job.spec.template.spec.containers[0].securityContext).toMatchObject({
+      allowPrivilegeEscalation: false, capabilities: { drop: ['ALL'] }, runAsNonRoot: true,
+    });
+  });
+
+  it('writes the repository secrets through the Gitea API and the pull Secret through the Kubernetes API', () => {
+    const { readFileSync } = require('node:fs');
+    const sync = readFileSync(path.join(__dirname, '..', 'projects', 'sync.sh'), 'utf8');
+    // Gitea API v1: PUT /repos/{owner}/{repo}/actions/secrets/{secretname}
+    expect(sync).toContain('$API/repos/$repo/actions/secrets/$1');
+    expect(sync).toContain('kubernetes.io/dockerconfigjson');
+    // pull credentials read only, push credentials write only packages
+    expect(sync).toMatch(/deploy-\$name-pull" read:package/);
+    expect(sync).toMatch(/deploy-\$name-push" write:package/);
   });
 });
