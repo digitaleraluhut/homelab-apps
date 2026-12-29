@@ -8,6 +8,7 @@ import {
   AuthType,
   createAppNamespace,
   createHomelabContextFromStack,
+  DEPLOYER_ROLE,
   PostgresInstance,
 } from '@mrsimpson/homelab-core-components';
 
@@ -381,31 +382,88 @@ new k8s.apps.v1.StatefulSet(
 );
 
 // ---------------------------------------------------------------------------
-// Platform smoke test: a non-admin user ci-smoke gets repository platform-smoke with workflow
-// smoke/smoke.yml; the Job waits for the runner to finish it and logs "SMOKE OK" or "SMOKE FAILED"
-// (kubectl -n gitea logs job/<name>). Runs again when the scripts or SMOKE_REVISION change. The
-// deploy does not wait for it (skipAwait), so a failing test does not block deploys.
+// Projects that deploy into the cluster: config gitea:projects, a list of { name, repo }. Each gets
+// namespace p-<name> (pod security restricted) with ServiceAccount deployer (the CI's deployer role,
+// limited to that namespace) and its token. The Job gitea-project-sync puts the token and registry
+// credentials into the repository's Actions secrets and an image pull Secret into the namespace
+// (projects/sync.sh). platform-smoke is the smoke test's own project.
 // ---------------------------------------------------------------------------
 
-const SMOKE_REVISION = 1;
-const smokeDir = path.join(__dirname, '..', 'smoke');
-const smokeFiles = {
-  'smoke.sh': readFileSync(path.join(smokeDir, 'smoke.sh'), 'utf8'),
-  'smoke.yml': readFileSync(path.join(smokeDir, 'smoke.yml'), 'utf8'),
+interface GiteaProject {
+  name: string;
+  repo: string;
+}
+const SMOKE_PROJECT: GiteaProject = { name: 'platform-smoke', repo: 'ci-smoke/platform-smoke' };
+const projects: GiteaProject[] = [SMOKE_PROJECT, ...(cfg.getObject<GiteaProject[]>('projects') ?? [])];
+for (const p of projects) {
+  if (!/^[a-z0-9]([a-z0-9-]{0,38}[a-z0-9])?$/.test(p.name)) {
+    throw new Error(`gitea:projects: invalid name "${p.name}" (lower-case letters, digits, dashes)`);
+  }
+  if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(p.repo)) {
+    throw new Error(`gitea:projects: invalid repo "${p.repo}" for ${p.name} (owner/repository)`);
+  }
+}
+if (new Set(projects.map((p) => p.name)).size !== projects.length) {
+  throw new Error('gitea:projects: project names must be unique');
+}
+
+const syncAccount = new k8s.core.v1.ServiceAccount('gitea-project-sync', {
+  metadata: { name: 'project-sync', namespace: ns.metadata.name, labels },
+});
+
+const projectResources = projects.map((p) => {
+  const pns = createAppNamespace(`p-${p.name}`).namespace.metadata.name;
+  const deployer = new k8s.core.v1.ServiceAccount(`p-${p.name}-deployer`, {
+    metadata: { name: 'deployer', namespace: pns },
+  });
+  const bindings = ['deployer', 'project-sync'].map(
+    (who) =>
+      new k8s.rbac.v1.RoleBinding(`p-${p.name}-bind-${who}`, {
+        metadata: { name: `gitea:${who}`, namespace: pns },
+        roleRef: { apiGroup: 'rbac.authorization.k8s.io', kind: 'ClusterRole', name: DEPLOYER_ROLE },
+        subjects: [
+          who === 'deployer'
+            ? { kind: 'ServiceAccount', name: 'deployer', namespace: `p-${p.name}` }
+            : { kind: 'ServiceAccount', name: 'project-sync', namespace: APP_NAME },
+        ],
+      }),
+  );
+  const token = new k8s.core.v1.Secret(
+    `p-${p.name}-deployer-token`,
+    {
+      metadata: {
+        name: 'deployer-token',
+        namespace: pns,
+        annotations: { 'kubernetes.io/service-account.name': 'deployer' },
+      },
+      type: 'kubernetes.io/service-account-token',
+    },
+    { dependsOn: [deployer] },
+  );
+  return [deployer, token, ...bindings];
+});
+
+const projectsDir = path.join(__dirname, '..', 'projects');
+const projectFiles = {
+  'sync.sh': readFileSync(path.join(projectsDir, 'sync.sh'), 'utf8'),
+  'sync-all.sh': readFileSync(path.join(projectsDir, 'sync-all.sh'), 'utf8'),
+  'projects.txt': projects.map((p) => `${p.name} ${p.repo}\n`).join(''),
 };
-const smokeHash = createHash('sha256')
-  .update(`${SMOKE_REVISION}\n${smokeFiles['smoke.sh']}\n${smokeFiles['smoke.yml']}`)
+const projectsHash = createHash('sha256')
+  .update(Object.values(projectFiles).join('\n'))
   .digest('hex')
   .slice(0, 8);
-const smokeConfig = new k8s.core.v1.ConfigMap('gitea-platform-smoke', {
-  metadata: { name: `gitea-platform-smoke-${smokeHash}`, namespace: ns.metadata.name, labels },
-  data: smokeFiles,
+const projectsConfig = new k8s.core.v1.ConfigMap('gitea-projects', {
+  metadata: { name: `gitea-projects-${projectsHash}`, namespace: ns.metadata.name, labels },
+  data: projectFiles,
 });
-new k8s.batch.v1.Job(
-  'gitea-platform-smoke',
-  {
+
+// A Job in namespace gitea with the Gitea admin CLI (data volume) and ServiceAccount project-sync.
+type ScriptVolume = { name: string; configMap: pulumi.Input<string>; mountPath: string };
+function giteaToolJob(name: string, script: string, extraVolumes: ScriptVolume[]) {
+  return {
     metadata: {
-      name: `gitea-platform-smoke-${smokeHash}`,
+      name,
       namespace: ns.metadata.name,
       labels,
       annotations: { 'pulumi.com/skipAwait': 'true' },
@@ -417,30 +475,73 @@ new k8s.batch.v1.Job(
         spec: {
           restartPolicy: 'Never',
           enableServiceLinks: false,
-          securityContext: { runAsUser: RUN_AS, runAsGroup: RUN_AS, fsGroup: RUN_AS, runAsNonRoot: true },
+          serviceAccountName: syncAccount.metadata.name,
+          securityContext: {
+            runAsUser: RUN_AS,
+            runAsGroup: RUN_AS,
+            fsGroup: RUN_AS,
+            runAsNonRoot: true,
+            seccompProfile: { type: 'RuntimeDefault' },
+          },
           containers: [
             {
-              name: 'smoke',
+              name: 'run',
               image,
-              command: ['/usr/local/bin/docker-entrypoint.sh', 'sh', '/smoke/smoke.sh'],
-              env: giteaEnv,
+              command: ['/usr/local/bin/docker-entrypoint.sh', 'sh', script],
+              env: [...giteaEnv, { name: 'HOMELAB_DOMAIN', value: domain }],
               securityContext: restrictedContainer,
               volumeMounts: [
                 { name: 'data', mountPath: DATA_MOUNT },
                 { name: 'data', mountPath: CONFIG_MOUNT },
-                { name: 'smoke', mountPath: '/smoke', readOnly: true },
+                { name: 'projects', mountPath: '/projects', readOnly: true },
+                ...extraVolumes.map((v) => ({ name: v.name, mountPath: v.mountPath, readOnly: true })),
               ],
             },
           ],
           volumes: [
             { name: 'data', persistentVolumeClaim: { claimName: DATA_CLAIM } },
-            { name: 'smoke', configMap: { name: smokeConfig.metadata.name } },
+            { name: 'projects', configMap: { name: projectsConfig.metadata.name } },
+            ...extraVolumes.map((v) => ({ name: v.name, configMap: { name: v.configMap } })),
           ],
         },
       },
     },
-  },
-  { dependsOn: [app.deployment], deleteBeforeReplace: true },
+  };
+}
+
+new k8s.batch.v1.Job(
+  'gitea-project-sync',
+  giteaToolJob(`gitea-project-sync-${projectsHash}`, '/projects/sync-all.sh', []),
+  { dependsOn: [app.deployment, ...projectResources.flat()], deleteBeforeReplace: true },
+);
+
+// ---------------------------------------------------------------------------
+// Platform smoke test: a non-admin user ci-smoke gets repository platform-smoke with workflow
+// smoke/smoke.yml; the Job waits for the runner to finish it and logs "SMOKE OK" or "SMOKE FAILED"
+// (kubectl -n gitea logs job/<name>). Runs again when the scripts or SMOKE_REVISION change. The
+// deploy does not wait for it (skipAwait), so a failing test does not block deploys.
+// ---------------------------------------------------------------------------
+
+const SMOKE_REVISION = 2;
+const smokeDir = path.join(__dirname, '..', 'smoke');
+const smokeFiles = {
+  'smoke.sh': readFileSync(path.join(smokeDir, 'smoke.sh'), 'utf8'),
+  'smoke.yml': readFileSync(path.join(smokeDir, 'smoke.yml'), 'utf8'),
+};
+const smokeHash = createHash('sha256')
+  .update(`${SMOKE_REVISION}\n${smokeFiles['smoke.sh']}\n${smokeFiles['smoke.yml']}\n${projectsHash}`)
+  .digest('hex')
+  .slice(0, 8);
+const smokeConfig = new k8s.core.v1.ConfigMap('gitea-platform-smoke', {
+  metadata: { name: `gitea-platform-smoke-${smokeHash}`, namespace: ns.metadata.name, labels },
+  data: smokeFiles,
+});
+new k8s.batch.v1.Job(
+  'gitea-platform-smoke',
+  giteaToolJob(`gitea-platform-smoke-${smokeHash}`, '/smoke/smoke.sh', [
+    { name: 'smoke', configMap: smokeConfig.metadata.name, mountPath: '/smoke' },
+  ]),
+  { dependsOn: [app.deployment, ...projectResources.flat()], deleteBeforeReplace: true },
 );
 
 // ---------------------------------------------------------------------------

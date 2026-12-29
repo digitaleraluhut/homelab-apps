@@ -60,3 +60,20 @@ Runs next to GitHub, not as a replacement.
 - Isolation: containers on the node. Good for our own repositories; untrusted code needs MicroVMs (homelab#83,
   RuntimeClass on the job pods). Image builds with `RUN` steps are not possible under `restricted`; images can be
   assembled without a daemon (e.g. `crane append` of build output onto a base image).
+
+## Projects: deploy into the cluster
+
+- A project is an entry in config `gitea:projects` (`[{name: hello, repo: alice/hello}]`), added by PR. It gets
+  namespace `p-<name>` (pod security `restricted`) with ServiceAccount `deployer`, bound to the CI's deployer role in
+  that namespace only (`ci-access:homelab-apps:deployer`; no cluster-scoped rights).
+- The Job `gitea-project-sync-<hash>` (runs when the list or `projects/` changes; `kubectl -n gitea logs job/…`) writes
+  into the repository the Actions secrets `KUBE_SERVER`, `KUBE_NAMESPACE`, `KUBE_TOKEN`, `KUBE_CA`, `REGISTRY`,
+  `REGISTRY_USER`, `REGISTRY_TOKEN` (push, `write:package` of the repository owner) and `PULL_REGISTRY`, and the
+  pull Secret `gitea-pull` (`read:package`) into `p-<name>`. It uses the site-admin bot `homelab-deployer`, whose
+  tokens never leave the Job. The repository must exist first and belong to a user (organizations: not yet).
+- Images: pushed in-cluster to `gitea.gitea.svc.cluster.local` (the registry answers with relative upload URLs, so
+  layers do not pass the tunnel); the nodes pull them as `gitea.<domain>/<owner>/<image>` with `gitea-pull`.
+- Example and end-to-end test: `smoke/smoke.yml` (build with `crane`, push, `kubectl apply`, check the app answers);
+  the Job `gitea-platform-smoke-<hash>` runs it in project `platform-smoke` and logs `SMOKE OK`.
+- What the deployer may do in its namespace: workloads, Services, ConfigMaps, Secrets, Ingress, Traefik routes,
+  Roles. A Traefik route can claim any host name, so public exposure of projects is an owner decision still open.

@@ -1,18 +1,19 @@
 # Platform smoke test (Job gitea-platform-smoke): a non-admin user ci-smoke gets a repository with
-# the workflow smoke.yml; the runner must run it to success. Prints SMOKE OK or SMOKE FAILED.
+# the workflow smoke.yml and deploy access to namespace p-platform-smoke; the runner must build,
+# push and deploy it to success. Prints SMOKE OK or SMOKE FAILED.
 set -eu
-G() { gitea -c "$GITEA_APP_INI" "$@"; }
-API=http://gitea.gitea.svc.cluster.local/api/v1
+. /projects/sync.sh
 U=ci-smoke; R=platform-smoke
 if ! G admin user list | awk 'NR>1 {print $2}' | grep -qx "$U"; then
   G admin user create --username "$U" --email "$U@localhost.invalid" --random-password --must-change-password=false >/dev/null
   echo "user $U created"
 fi
-TOKEN=$(G admin user generate-access-token --username "$U" --token-name "smoke-$(date +%s)" --scopes write:repository,write:user,write:package --raw)
+TOKEN=$(token_for "$U" smoke write:repository,write:user)
 A="Authorization: token $TOKEN"; J="Content-Type: application/json"
-curl -fsS -o /dev/null -X PUT -H "$A" -H "$J" "$API/user/actions/secrets/REGISTRY_TOKEN" -d "{\"data\":\"$TOKEN\"}"
 curl -sS -o /dev/null -X DELETE -H "$A" "$API/repos/$U/$R" || true
 curl -fsS -o /dev/null -X POST -H "$A" -H "$J" "$API/user/repos" -d "{\"name\":\"$R\",\"private\":true,\"auto_init\":true}"
+ensure_bot
+sync_project platform-smoke "$U/$R"
 curl -fsS -o /dev/null -X POST -H "$A" -H "$J" "$API/repos/$U/$R/contents/.gitea/workflows/smoke.yml" \
   -d "{\"message\":\"smoke\",\"content\":\"$(base64 -w0 /smoke/smoke.yml)\"}"
 echo "repository $U/$R with workflow pushed; waiting for the run"
