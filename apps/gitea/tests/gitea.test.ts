@@ -36,7 +36,14 @@ describe('gitea image', () => {
 describe('gitea settings (GITEA__<section>__<KEY>, config cheat sheet)', () => {
   it.each([
     ['GITEA__security__INSTALL_LOCK', 'true'], // nobody can claim the installer and become admin
-    ['GITEA__service__DISABLE_REGISTRATION', 'true'], // accounts only by invitation
+    ['GITEA__service__DISABLE_REGISTRATION', 'false'], // accounts come from Zitadel sign-in ...
+    ['GITEA__service__ALLOW_ONLY_EXTERNAL_REGISTRATION', 'true'], // ... and only from there
+    ['GITEA__service__SHOW_REGISTRATION_BUTTON', 'false'],
+    ['GITEA__oauth2_client__ENABLE_AUTO_REGISTRATION', 'true'],
+    ['GITEA__oauth2_client__ACCOUNT_LINKING', 'login'], // linking an existing account needs its password
+    ['GITEA__service__DEFAULT_ALLOW_CREATE_ORGANIZATION', 'true'], // everyone may create projects
+    ['GITEA__actions__ENABLED', 'true'],
+    ['GITEA__packages__ENABLED', 'true'], // container registry
     ['GITEA__service__REQUIRE_SIGNIN_VIEW', 'true'], // no anonymous browsing, API included
     ['GITEA__server__DISABLE_SSH', 'true'], // git over HTTPS only
     ['GITEA__database__DB_TYPE', 'postgres'],
@@ -94,5 +101,81 @@ describe('gitea network', () => {
     expect(svc.spec.ports).toEqual([
       expect.objectContaining({ nodePort: 30300, targetPort: container.ports[0].containerPort }),
     ]);
+  });
+});
+
+
+describe('Zitadel sign-in (configure-sso init container)', () => {
+  const init = pod.initContainers.find((c: any) => c.name === 'configure-sso');
+  const initEnv = (name: string) => init.env.find((e: any) => e.name === name);
+
+  it('runs the image entrypoint first (app.ini from the environment), then the sign-in script', () => {
+    expect(init.image).toBe(container.image);
+    expect(init.command.slice(0, 3)).toEqual(['/usr/local/bin/docker-entrypoint.sh', 'sh', '-c']);
+  });
+
+  it('reads the client from the optional gitea-oidc Secret, so Gitea also starts without it', () => {
+    for (const [name, key] of [['OIDC_CLIENT_ID', 'client-id'], ['OIDC_CLIENT_SECRET', 'client-secret']]) {
+      expect(initEnv(name).valueFrom.secretKeyRef).toEqual({ name: 'gitea-oidc', key, optional: true });
+    }
+  });
+
+  it('admits only members of the developers role and discovers Zitadel at id.<domain>', () => {
+    const script = init.command[3];
+    expect(script).toContain('--required-claim-name groups --required-claim-value developers');
+    expect(script).toContain('https://id.$HOMELAB_DOMAIN/.well-known/openid-configuration');
+    expect(script).toMatch(/update-oauth --id/); // a second run updates instead of adding a duplicate
+    expect(initEnv('HOMELAB_DOMAIN').value).toBe('example.org');
+  });
+
+  it('passes pod security restricted', () => {
+    expect(init.securityContext).toMatchObject({
+      allowPrivilegeEscalation: false, capabilities: { drop: ['ALL'] }, runAsNonRoot: true,
+      seccompProfile: { type: 'RuntimeDefault' },
+    });
+  });
+});
+
+describe('CI runner in namespace gitea-ci', () => {
+  const runner = ofType('apps/v1:StatefulSet')[0].inputs;
+  const rpod = runner.spec.template.spec;
+  const rc = rpod.containers[0];
+  const renv = (name: string) => rc.env.find((e: any) => e.name === name);
+  const config = JSON.parse(ofType('core/v1:ConfigMap').find((c) => c.inputs.metadata.name === 'runner-config')!.inputs.data['config.yaml']);
+
+  it('runs gitea/runner pinned by digest in its own namespace', () => {
+    expect(runner.metadata.namespace).toBe('gitea-ci');
+    expect(rc.image).toMatch(/^docker\.io\/gitea\/runner:6\.2\.1@sha256:[0-9a-f]{64}$/);
+  });
+
+  it('registers at the in-cluster Gitea with the token Gitea itself was given', () => {
+    expect(renv('GITEA_INSTANCE_URL').value).toBe('http://gitea.gitea.svc.cluster.local');
+    const giteaToken = env('GITEA_RUNNER_REGISTRATION_TOKEN').valueFrom.secretKeyRef;
+    const runnerToken = renv('GITEA_RUNNER_REGISTRATION_TOKEN').valueFrom.secretKeyRef;
+    const secretIn = (ns: string, name: string) =>
+      ofType('core/v1:Secret').find((s) => s.inputs.metadata.namespace === ns && s.inputs.metadata.name === name)!.inputs;
+    expect(secretIn('gitea', giteaToken.name).stringData.token).toBe(secretIn('gitea-ci', runnerToken.name).stringData.token);
+  });
+
+  it('runs every job as a pod (kubernetes:// labels), no Docker daemon', () => {
+    expect(config.runner.labels.length).toBeGreaterThan(0);
+    for (const l of config.runner.labels) expect(l).toMatch(/:kubernetes:\/\//);
+    expect(config.kubernetes.namespace).toBe('gitea-ci');
+  });
+
+  it('job pods and the runner pass pod security restricted', () => {
+    const jobPod = config.kubernetes.pod_template.spec;
+    expect(jobPod.securityContext).toMatchObject({ runAsNonRoot: true, seccompProfile: { type: 'RuntimeDefault' } });
+    for (const c of jobPod.containers) {
+      expect(c.securityContext).toEqual({ allowPrivilegeEscalation: false, capabilities: { drop: ['ALL'] } });
+    }
+    expect(rpod.securityContext).toMatchObject({ runAsNonRoot: true, seccompProfile: { type: 'RuntimeDefault' } });
+    expect(rc.securityContext).toMatchObject({ allowPrivilegeEscalation: false, capabilities: { drop: ['ALL'] } });
+  });
+
+  it('may only manage pods and their secrets in its own namespace', () => {
+    const role = ofType('rbac.authorization.k8s.io/v1:Role').find((r) => r.inputs.metadata.namespace === 'gitea-ci')!.inputs;
+    expect(role.rules.flatMap((r: any) => r.resources).sort()).toEqual(['pods', 'pods/exec', 'pods/log', 'secrets']);
+    expect(ofType('rbac.authorization.k8s.io/v1:ClusterRole')).toHaveLength(0);
   });
 });
