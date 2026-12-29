@@ -235,9 +235,12 @@ describe('gitea sign-in, pure functions', () => {
     });
   });
 
-  it('paths: GET the one Secret, POST the collection (core/v1 Secret operations)', () => {
+  it('paths: the one Secret is read and written at its resource path; no write to the collection', () => {
+    // PUT at the resource path is create-or-replace (API concepts, "API verbs": Kubernetes classifies
+    // a PUT as create or update based on the state of the existing object); POST to the collection
+    // would 409 on a Secret that is already there.
     expect(cfg.giteaSecretPath).toBe('/api/v1/namespaces/gitea/secrets/gitea-oidc');
-    expect(cfg.giteaSecretsPath).toBe('/api/v1/namespaces/gitea/secrets');
+    expect(cfg).not.toHaveProperty('giteaSecretsPath');
   });
 
   it('k8sContext: null without GITEA_BASE_URL; the in-cluster defaults, the files env-overridable', () => {
@@ -386,7 +389,15 @@ describe('a run against an admin API double', () => {
           if (req.headers.authorization !== 'Bearer k8s-token') return json(401, { kind: 'Status' });
           if (req.method === 'GET' && req.url === cfg.giteaSecretPath)
             return k8s.secret ? json(200, k8s.secret) : json(404, { kind: 'Status', status: 'Failure', reason: 'NotFound' });
-          if (req.method === 'POST' && req.url === cfg.giteaSecretsPath) {
+          // PUT at the resource path: create or replace, as the API server does (API concepts, "API verbs").
+          if (req.method === 'PUT' && req.url === cfg.giteaSecretPath) {
+            const existed = k8s.secret !== null;
+            k8s.secret = JSON.parse(body);
+            return json(existed ? 200 : 201, k8s.secret);
+          }
+          // POST to the collection, as the API server does: 409 when the Secret already exists.
+          if (req.method === 'POST' && req.url === '/api/v1/namespaces/gitea/secrets') {
+            if (k8s.secret) return json(409, { kind: 'Status', status: 'Failure', reason: 'AlreadyExists' });
             k8s.secret = JSON.parse(body);
             return json(201, k8s.secret);
           }
@@ -478,8 +489,9 @@ describe('a run against an admin API double', () => {
     expect(log).toContain('oidc app oauth2-proxy-users: unchanged, client id app-1@homelab-apps');
     expect(log).toContain('oidc app oauth2-proxy-developers: unchanged, client id app-2@homelab-apps');
     expect(state.apps.map((a) => a.oidcConfig.redirectUris)).toContainEqual(['https://gitea.example.org/user/oauth2/zitadel/callback']);
-    // One POST of the Secret to the collection, with the creation response\u2019s client id and secret.
-    expect(k8s.seen.map((s) => `${s.method} ${s.path}`)).toEqual([`POST ${cfg.giteaSecretsPath}`]);
+    // One PUT of the Secret to its resource path (the double created it: it did not exist),
+    // with the creation response\u2019s client id and secret.
+    expect(k8s.seen.map((s) => `${s.method} ${s.path}`)).toEqual([`PUT ${cfg.giteaSecretPath}`]);
     expect(k8s.seen.every((s) => s.auth === 'Bearer k8s-token')).toBe(true);
     const written = k8s.secret;
     expect(written.metadata).toEqual({ name: 'gitea-oidc', namespace: 'gitea' });
@@ -508,11 +520,45 @@ describe('a run against an admin API double', () => {
     expect(log.some((l) => l.includes('client secret regenerated') && l.includes('gitea/gitea-oidc written'))).toBe(true);
     expect(seen.filter((s) => s.path.endsWith('/oidc_config/_generate_client_secret')).map((s) => s.path))
       .toEqual(['/management/v1/projects/p-1/apps/app-3/oidc_config/_generate_client_secret']);
-    expect(k8s.seen.map((s) => `${s.method} ${s.path}`)).toEqual([`GET ${cfg.giteaSecretPath}`, `POST ${cfg.giteaSecretsPath}`]);
+    expect(k8s.seen.map((s) => `${s.method} ${s.path}`)).toEqual([`GET ${cfg.giteaSecretPath}`, `PUT ${cfg.giteaSecretPath}`]);
     const written = k8s.secret;
     expect(Buffer.from(written.data['client-id'], 'base64').toString()).toBe('app-3@homelab-apps');
     expect(Buffer.from(written.data['client-secret'], 'base64').toString()).toBe('regenerated-1');
     expect(log.join(' ')).not.toContain('regenerated-1');
+  });
+
+  it('gitea: no app but the Secret present (the app was deleted in the console) \u2014 the old Secret is replaced, not rejected with 409', async () => {
+    // The state a POST could not handle: the app is gone while Secret gitea/gitea-oidc still holds
+    // the deleted app\u2019s credentials. The write is a create-or-replace PUT, so the run ends with
+    // a consistent pair instead of failing on 409 on every later run.
+    k8s.secret = {
+      apiVersion: 'v1', kind: 'Secret',
+      metadata: { name: 'gitea-oidc', namespace: 'gitea' },
+      data: {
+        'client-id': Buffer.from('app-3@homelab-apps').toString('base64'),
+        'client-secret': Buffer.from('deleted-app-secret').toString('base64'),
+      },
+    };
+    state.apps = state.apps.filter((a) => a.name !== 'gitea');
+    k8s.seen.length = 0;
+    const log: string[] = [];
+    await cfg.main(giteaEnv(), (l: string) => log.push(l));
+    expect(log.some((l) => l.includes('oidc app gitea: created') && l.includes('gitea/gitea-oidc written'))).toBe(true);
+    expect(k8s.seen.map((s) => `${s.method} ${s.path}`)).toEqual([`PUT ${cfg.giteaSecretPath}`]);
+    // Consistent pair: the Secret holds the new app\u2019s client id and the creation response\u2019s secret.
+    const app = state.apps.find((a) => a.name === 'gitea');
+    const written = k8s.secret;
+    expect(Buffer.from(written.data['client-id'], 'base64').toString()).toBe(app.oidcConfig.clientId);
+    expect(Buffer.from(written.data['client-secret'], 'base64').toString()).toBe('oidc-secret-value');
+    expect(log.join(' ')).not.toContain('oidc-secret-value');
+    // The next run finds app and Secret present: nothing changes, no regeneration.
+    k8s.seen.length = 0;
+    const log2: string[] = [];
+    await cfg.main(giteaEnv(), (l: string) => log2.push(l));
+    expect(log2).toContain(`oidc app gitea: unchanged, client id ${app.oidcConfig.clientId}`);
+    expect(log2).toContain('secret gitea/gitea-oidc: present');
+    expect(k8s.seen.map((s) => `${s.method} ${s.path}`)).toEqual([`GET ${cfg.giteaSecretPath}`]);
+    expect(state.regens).toBe(1); // only the earlier regenerate test regenerated
   });
 });
 
@@ -584,10 +630,18 @@ describe('rendered resources', () => {
     expect(pod.automountServiceAccountToken).toBe(true);
     // wiki ci-access-rbac.md: the CI may bind only this ClusterRole, only in namespaces labelled
     // homelab/deployer=homelab-apps; the subject is the Job\u2019s service account in namespace zitadel.
-    const rb = one('rbac.authorization.k8s.io/v1:RoleBinding', 'gitea-oidc');
+    // roleRef.apiGroup is the RBAC API group: the Kubernetes RBAC guide\u2019s RoleBinding examples set
+    // it to rbac.authorization.k8s.io (kubernetes.io/docs/reference/access-authn-authz/rbac/). The
+    // expected value is derived from the rendered resource\u2019s own type
+    // (rbac.authorization.k8s.io/v1:RoleBinding), not written as a literal the program could disagree with.
+    const rbEntry = rendered.find(
+      (r) => r.type === 'kubernetes:rbac.authorization.k8s.io/v1:RoleBinding' && r.name === 'gitea-oidc',
+    )!;
+    const [roleRefApiGroup] = rbEntry.type.replace('kubernetes:', '').split('/');
+    const rb = rbEntry.inputs;
     expect(rb.metadata.namespace).toBe('gitea');
     expect(rb.roleRef).toEqual({
-      apiGroup: 'rbac.authorization.kubernetes.io',
+      apiGroup: roleRefApiGroup,
       kind: 'ClusterRole',
       name: 'ci-access:homelab-apps:deployer',
     });

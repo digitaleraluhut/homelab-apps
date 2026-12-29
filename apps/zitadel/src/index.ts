@@ -775,7 +775,9 @@ const configureServiceAccount = new k8s.core.v1.ServiceAccount(`${APP_NAME}-conf
 const giteaOidcRoleBinding = new k8s.rbac.v1.RoleBinding('gitea-oidc', {
   metadata: { name: 'zitadel-configure', namespace: 'gitea' },
   roleRef: {
-    apiGroup: 'rbac.authorization.kubernetes.io',
+    // The RBAC API group, rbac.authorization.k8s.io — the group of the RoleBinding itself
+    // (Kubernetes RBAC guide, RoleBinding examples; same as apps/gitea/src/index.ts:275).
+    apiGroup: 'rbac.authorization.k8s.io',
     kind: 'ClusterRole',
     name: 'ci-access:homelab-apps:deployer',
   },

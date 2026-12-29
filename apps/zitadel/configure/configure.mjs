@@ -334,9 +334,18 @@ export function giteaSecret(clientId, clientSecret) {
   };
 }
 
-/** GET the one Secret; POST the collection to create it (core/v1 Secret operations). */
+/**
+ * The one Secret's resource path. Written with PUT: the API server classifies a PUT as create or
+ * update based on the state of the existing object (API concepts, "API verbs"), so one call writes
+ * the Secret whether it exists or not. POST to the collection would be rejected with 409 when a
+ * Secret is already there (a stale one from a deleted app), and every later run would fail the same
+ * way.
+ */
 export const giteaSecretPath = `/api/v1/namespaces/${GITEA_SECRET_NAMESPACE}/secrets/${GITEA_SECRET_NAME}`;
-export const giteaSecretsPath = `/api/v1/namespaces/${GITEA_SECRET_NAMESPACE}/secrets`;
+
+/** Write the Secret: PUT to its resource path, create or replace (see giteaSecretPath). */
+const writeGiteaSecret = (k8s, clientId, clientSecret) =>
+  k8sCall(k8s.api, 'PUT', giteaSecretPath, { ...k8s, body: giteaSecret(clientId, clientSecret) });
 
 /**
  * The Kubernetes connection for the gitea Secret, from the Job's service account mount (token and CA
@@ -389,10 +398,16 @@ function k8sCall(api, method, path, { auth, ca, body } = {}) {
 
 /**
  * The gitea OIDC app and its Kubernetes Secret. The client secret is never logged.
- * - no app: create it; the creation response carries the secret, which goes straight into the Secret.
+ * The states of (app, Secret), and what each ends with — every one ends with the app and the Secret
+ * holding the same client id and a valid secret:
+ * - no app, no Secret: create the app; the creation response carries the secret, which goes straight
+ *   into the Secret (the PUT creates it).
+ * - no app, Secret present (the app was deleted in the console, or an earlier run wrote a Secret and
+ *   then failed): create the app; the old Secret holds the deleted app's credentials, and the PUT
+ *   replaces it (a POST would be rejected with 409 and every run would fail the same way).
+ * - app present, Secret missing (GET 404): nobody knows the app's secret any more, so regenerate it
+ *   (the response has only clientSecret; the clientId is the app's) and write the Secret.
  * - app present, config differs: update the config (the secret stays), then the Secret check below.
- * - app present, Secret missing (GET 404): regenerate the secret (the response has only clientSecret;
- *   the clientId is the app's) and write the Secret.
  * - app and Secret present: nothing changes.
  */
 async function giteaApp(m, projectId, env, log, k8s) {
@@ -400,7 +415,7 @@ async function giteaApp(m, projectId, env, log, k8s) {
   const app = findApp(await m('POST', `/projects/${projectId}/apps/_search`, appQuery(GITEA_APP)), GITEA_APP);
   if (!app) {
     const res = await m('POST', `/projects/${projectId}/apps/oidc`, { name: GITEA_APP, ...config });
-    await k8sCall(k8s.api, 'POST', giteaSecretsPath, { ...k8s, body: giteaSecret(res.clientId, res.clientSecret) });
+    await writeGiteaSecret(k8s, res.clientId, res.clientSecret);
     log(`oidc app ${GITEA_APP}: created, client id ${res.clientId}; secret ${GITEA_SECRET_NAMESPACE}/${GITEA_SECRET_NAME} written`);
     return;
   }
@@ -414,7 +429,7 @@ async function giteaApp(m, projectId, env, log, k8s) {
     return;
   }
   const res = await m('POST', `/projects/${projectId}/apps/${app.id}/oidc_config/_generate_client_secret`, {});
-  await k8sCall(k8s.api, 'POST', giteaSecretsPath, { ...k8s, body: giteaSecret(app.oidcConfig.clientId, res.clientSecret) });
+  await writeGiteaSecret(k8s, app.oidcConfig.clientId, res.clientSecret);
   log(`oidc app ${GITEA_APP}: client secret regenerated, secret ${GITEA_SECRET_NAMESPACE}/${GITEA_SECRET_NAME} written`);
 }
 

@@ -50,7 +50,8 @@ Purpose: single identity per person in the homelab — local login (password, pa
 | Service account rights for app sign-in | `IAM_OWNER` includes `project.create`/`write`, `project.role.write`, `project.app.write`, `org.action.write`, `org.flow.write`, `user.grant.write` | <https://github.com/zitadel/zitadel/blob/v4.20.3/cmd/defaults.yaml> (InternalAuthZ roles, IAM_OWNER) |
 | Configure Job image | `docker.io/library/node:24.22-alpine3.24@sha256:116b800c3754b440ee0aa3ed2f20f5bf3d99a554bfd9adeea09ea8017f6e85f5` (registry API, 2026-11-20) | <https://hub.docker.com/_/node> |
 | Regenerate an OIDC app client secret | `POST /management/v1/projects/{project_id}/apps/{app_id}/oidc_config/_generate_client_secret`; the response carries only `clientSecret` (no clientId), so the client id is the app's `oidcConfig.clientId`. Marked deprecated upstream in favour of the application service v2 GenerateClientSecret, but present and routable in v4.20.3. | <https://github.com/zitadel/zitadel/blob/v4.20.3/proto/zitadel/management.proto> (rpc RegenerateOIDCClientSecret at line 3932; RegenerateOIDCClientSecretRequest/Response at lines 10667-10680) |
-| Kubernetes Secret API | `GET /api/v1/namespaces/{namespace}/secrets/{name}` (read; 404 when missing), `POST /api/v1/namespaces/{namespace}/secrets` (create); `Secret.data` values are base64-encoded strings | <https://kubernetes.io/docs/reference/kubernetes-api/core/secret-v1/> (Secret object and its operations) |
+| Kubernetes Secret API | `GET /api/v1/namespaces/{namespace}/secrets/{name}` (read; 404 when missing), `PUT /api/v1/namespaces/{namespace}/secrets/{name}` (create or replace: "For PUT requests, Kubernetes internally classifies these as either create or update based on the state of the existing object"); `Secret.data` values are base64-encoded strings | <https://kubernetes.io/docs/reference/kubernetes-api/core/secret-v1/> (Secret object and its operations) + <https://kubernetes.io/docs/reference/using-api/api-concepts/> ("API verbs") |
+| RBAC API group of roleRef | a RoleBinding's `roleRef.apiGroup` is `rbac.authorization.k8s.io` (the examples on the RBAC guide set it there); the API server rejects a binding whose roleRef group is wrong | <https://kubernetes.io/docs/reference/access-authn-authz/rbac/> (RoleBinding examples) |
 | In-cluster API server access | the API server is the Service `kubernetes` in the default namespace, reachable at `kubernetes.default.svc` over https; the pod's service account token is at `/var/run/secrets/kubernetes.io/serviceaccount/token`, the CA bundle at `/var/run/secrets/kubernetes.io/serviceaccount/ca.crt` (verify the server against it) | <https://kubernetes.io/docs/tasks/run-application/access-api-from-pod/> |
 | CI RoleBinding rights | the homelab-apps CI may bind only ClusterRole `ci-access:homelab-apps:deployer`, and only in namespaces labelled `homelab/deployer=homelab-apps` (apps create their namespace with that label) | wiki `ci-access-rbac.md` (homelab-wiki) |
 
@@ -117,10 +118,12 @@ up, idempotently, the contract with the gitea app (apps/gitea, built separately)
   `client_secret_basic`, `idTokenRoleAssertion` and `idTokenUserinfoAssertion` on. The two
   oauth2-proxy apps are not touched.
 - The app's client id and secret go into the Kubernetes Secret `gitea-oidc` in namespace `gitea`, keys
-  `client-id` and `client-secret`. Zitadel returns the secret only when the app is created; when the app
-  exists but the Secret is missing, the Job regenerates the secret
-  (`RegenerateOIDCClientSecret`) and writes it. App and Secret both present: nothing changes. The Job
-  never logs the secret.
+  `client-id` and `client-secret`. The write is a `PUT` to the Secret's resource path (create or
+  replace), so every state of (app, Secret) ends with a consistent pair: no app → create it and write
+  the Secret from the creation response (a leftover Secret from a deleted app is replaced, not
+  rejected with 409); app but Secret missing → Zitadel returns the secret only at creation, so the Job
+  regenerates it (`RegenerateOIDCClientSecret`) and writes it; app and Secret both present → nothing
+  changes. The Job never logs the secret.
 - For that the Job runs as the ServiceAccount `zitadel-configure` in namespace `zitadel` with its token
   mounted (`automountServiceAccountToken: true` for this Job only), and namespace `gitea` binds the
   ClusterRole `ci-access:homelab-apps:deployer` to it (RoleBinding `zitadel-configure`). The homelab-apps
