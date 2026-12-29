@@ -1,3 +1,6 @@
+import { createHash } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import * as path from 'node:path';
 import * as k8s from '@pulumi/kubernetes';
 import * as pulumi from '@pulumi/pulumi';
 import * as random from '@pulumi/random';
@@ -375,6 +378,69 @@ new k8s.apps.v1.StatefulSet(
     },
   },
   { dependsOn: [ciBinding, app.deployment] },
+);
+
+// ---------------------------------------------------------------------------
+// Platform smoke test: a non-admin user ci-smoke gets repository platform-smoke with workflow
+// smoke/smoke.yml; the Job waits for the runner to finish it and logs "SMOKE OK" or "SMOKE FAILED"
+// (kubectl -n gitea logs job/<name>). Runs again when the scripts or SMOKE_REVISION change. The
+// deploy does not wait for it (skipAwait), so a failing test does not block deploys.
+// ---------------------------------------------------------------------------
+
+const SMOKE_REVISION = 1;
+const smokeDir = path.join(__dirname, '..', 'smoke');
+const smokeFiles = {
+  'smoke.sh': readFileSync(path.join(smokeDir, 'smoke.sh'), 'utf8'),
+  'smoke.yml': readFileSync(path.join(smokeDir, 'smoke.yml'), 'utf8'),
+};
+const smokeHash = createHash('sha256')
+  .update(`${SMOKE_REVISION}\n${smokeFiles['smoke.sh']}\n${smokeFiles['smoke.yml']}`)
+  .digest('hex')
+  .slice(0, 8);
+const smokeConfig = new k8s.core.v1.ConfigMap('gitea-platform-smoke', {
+  metadata: { name: `gitea-platform-smoke-${smokeHash}`, namespace: ns.metadata.name, labels },
+  data: smokeFiles,
+});
+new k8s.batch.v1.Job(
+  'gitea-platform-smoke',
+  {
+    metadata: {
+      name: `gitea-platform-smoke-${smokeHash}`,
+      namespace: ns.metadata.name,
+      labels,
+      annotations: { 'pulumi.com/skipAwait': 'true' },
+    },
+    spec: {
+      backoffLimit: 0,
+      ttlSecondsAfterFinished: 7 * 24 * 3600,
+      template: {
+        spec: {
+          restartPolicy: 'Never',
+          enableServiceLinks: false,
+          securityContext: { runAsUser: RUN_AS, runAsGroup: RUN_AS, fsGroup: RUN_AS, runAsNonRoot: true },
+          containers: [
+            {
+              name: 'smoke',
+              image,
+              command: ['/usr/local/bin/docker-entrypoint.sh', 'sh', '/smoke/smoke.sh'],
+              env: giteaEnv,
+              securityContext: restrictedContainer,
+              volumeMounts: [
+                { name: 'data', mountPath: DATA_MOUNT },
+                { name: 'data', mountPath: CONFIG_MOUNT },
+                { name: 'smoke', mountPath: '/smoke', readOnly: true },
+              ],
+            },
+          ],
+          volumes: [
+            { name: 'data', persistentVolumeClaim: { claimName: DATA_CLAIM } },
+            { name: 'smoke', configMap: { name: smokeConfig.metadata.name } },
+          ],
+        },
+      },
+    },
+  },
+  { dependsOn: [app.deployment], deleteBeforeReplace: true },
 );
 
 // ---------------------------------------------------------------------------

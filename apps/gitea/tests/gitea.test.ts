@@ -186,3 +186,34 @@ describe('CI runner in namespace gitea-ci', () => {
     expect(ofType('rbac.authorization.k8s.io/v1:ClusterRole')).toHaveLength(0);
   });
 });
+
+describe('platform smoke test', () => {
+  const job = ofType('batch/v1:Job').find((j) => j.name === 'gitea-platform-smoke')!.inputs;
+  const cm = ofType('core/v1:ConfigMap').find((c) => c.name === 'gitea-platform-smoke')!.inputs;
+
+  it('ships exactly the scripts in apps/gitea/smoke, under a name that changes with them', () => {
+    const { readFileSync } = require('node:fs');
+    for (const f of ['smoke.sh', 'smoke.yml']) {
+      expect(cm.data[f]).toBe(readFileSync(path.join(__dirname, '..', 'smoke', f), 'utf8'));
+    }
+    expect(job.metadata.name).toBe(cm.metadata.name);
+  });
+
+  it('does not block deploys and runs once', () => {
+    expect(job.metadata.annotations['pulumi.com/skipAwait']).toBe('true');
+    expect(job.spec.backoffLimit).toBe(0);
+  });
+
+  it('runs the workflow on the node-24 runner label and pushes to the in-cluster registry', () => {
+    expect(cm.data['smoke.yml']).toContain('runs-on: node-24');
+    expect(cm.data['smoke.yml']).toContain('REGISTRY: gitea.gitea.svc.cluster.local');
+    expect(cm.data['smoke.sh']).not.toMatch(/--admin/); // the test user is no admin
+  });
+
+  it('passes pod security restricted', () => {
+    expect(job.spec.template.spec.containers[0].securityContext).toMatchObject({
+      allowPrivilegeEscalation: false, capabilities: { drop: ['ALL'] }, runAsNonRoot: true,
+      seccompProfile: { type: 'RuntimeDefault' },
+    });
+  });
+});
