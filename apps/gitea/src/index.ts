@@ -249,7 +249,7 @@ new k8s.core.v1.Service(
 const { namespace: ciNs } = createAppNamespace(CI_NAMESPACE);
 const ciLabels = { app: 'gitea-runner' };
 
-const ciToken = new k8s.core.v1.Secret('gitea-runner-token', {
+const ciToken = new k8s.core.v1.Secret('gitea-ci-runner-token', {
   metadata: { name: 'runner-token', namespace: ciNs.metadata.name, labels: ciLabels },
   stringData: { token: runnerToken },
 });
