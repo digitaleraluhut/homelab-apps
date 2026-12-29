@@ -1,0 +1,26 @@
+# Platform smoke test: run by the Job gitea-platform-smoke in repository ci-smoke/platform-smoke.
+name: smoke
+on: [push]
+jobs:
+  build:
+    runs-on: node-24
+    steps:
+      - uses: actions/checkout@v4
+      - name: a job pod runs node
+        run: node -e "console.log('node', process.version, 'uid', process.getuid())"
+      - name: an image without a daemon (crane), pushed to Gitea's registry
+        env:
+          REGISTRY: gitea.gitea.svc.cluster.local
+          REGISTRY_TOKEN: ${{ secrets.REGISTRY_TOKEN }}
+        run: |
+          set -eu
+          cd /tmp
+          curl -fsSLo crane.tgz https://github.com/google/go-containerregistry/releases/download/v0.22.1/go-containerregistry_Linux_x86_64.tar.gz
+          echo "0ab7a1d6932a213aed964ce97666c3077fe691c8606413674a8b3e0b9ec4cda0  crane.tgz" | sha256sum -c -
+          tar xzf crane.tgz crane
+          mkdir -p layer/srv && echo "hello from ${GITHUB_REPOSITORY} ${GITHUB_SHA}" > layer/srv/index.html
+          tar -C layer -cf layer.tar .
+          ./crane auth login "$REGISTRY" -u ci-smoke -p "$REGISTRY_TOKEN"
+          ./crane --insecure append -b docker.io/library/busybox:1.37 -f layer.tar -t "$REGISTRY/ci-smoke/hello:smoke"
+          ./crane --insecure manifest "$REGISTRY/ci-smoke/hello:smoke" | head -c 300; echo
+          echo "SMOKE IMAGE PUSHED"
