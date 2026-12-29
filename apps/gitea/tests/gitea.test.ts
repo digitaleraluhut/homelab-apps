@@ -21,6 +21,13 @@ const pod = deployment.spec.template.spec;
 const container = pod.containers[0];
 const env = (name: string) => container.env.find((e: { name: string }) => e.name === name);
 
+describe('the program', () => {
+  it('gives every resource its own name (Pulumi refuses duplicate URNs, the mocks do not)', () => {
+    const urns = rendered.map((r) => r.urn);
+    expect(urns.filter((u, i) => urns.indexOf(u) !== i)).toEqual([]);
+  });
+});
+
 describe('gitea image', () => {
   it('is pinned by digest, so every deploy runs the same bytes', () => {
     // Digest of 28.3.0-rootless: https://hub.docker.com/v2/repositories/gitea/gitea/tags/28.3.0-rootless
