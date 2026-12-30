@@ -171,6 +171,8 @@ const ssoInit = {
   env: [
     ...giteaEnv,
     { name: 'HOMELAB_DOMAIN', value: domain },
+    // Raise to restart Gitea and run this setup again, e.g. after the zitadel Job wrote Secret gitea-oidc.
+    { name: 'SSO_REVISION', value: '2' },
     { name: 'OIDC_CLIENT_ID', valueFrom: { secretKeyRef: { name: OIDC_SECRET, key: 'client-id', optional: true } } },
     { name: 'OIDC_CLIENT_SECRET', valueFrom: { secretKeyRef: { name: OIDC_SECRET, key: 'client-secret', optional: true } } },
   ],
