@@ -1,10 +1,12 @@
 // Configures Zitadel through its REST APIs inside the cluster: GitHub as a linkable identity provider,
-// the login policy, mail, and app sign-in for oauth2-proxy (project, roles, OIDC apps, the groups claim,
-// role grants). Runs in the Job zitadel-configure (src/index.ts); idempotent: a second run changes nothing.
-// Node built-ins only. Sources (zitadel v4.20.3) are listed in README.md, "## Upstream facts".
+// the login policy, mail, app sign-in for oauth2-proxy (project, roles, OIDC apps, the groups claim,
+// role grants) and the gitea OIDC app, whose client id and secret go into a Kubernetes Secret
+// (src/index.ts). Runs in the Job zitadel-configure; idempotent: a second run changes nothing.
+// Node built-ins only. Sources (zitadel v4.20.3, Kubernetes API) are in README.md, "## Upstream facts".
 import { createSign } from 'node:crypto';
-import { realpathSync } from 'node:fs';
+import { readFileSync, realpathSync } from 'node:fs';
 import http from 'node:http';
+import https from 'node:https';
 import { pathToFileURL } from 'node:url';
 
 /** The service account key file (machine_key.go:62-70), from its base64 form in ESC. */
@@ -298,6 +300,149 @@ export function grantPlan(list, projectId, grant) {
 /** Whether a ListLoginPolicyIDPsResponse already links the provider. */
 export const linked = (list, idpId) => (list.result ?? []).some((l) => l.idpId === idpId);
 
+// Gitea sign-in (implementation step 1 of the Gitea platform, owner's goal 2026-12-29): one more OIDC
+// web app in the project, and its client id and secret in the Kubernetes Secret gitea-oidc in namespace
+// gitea, which the gitea app reads. Zitadel returns the client secret only when the app is created;
+// when the app exists but the Secret is missing, the secret is regenerated
+// (RegenerateOIDCClientSecret). The Job's service account may write that Secret (RoleBinding in the
+// gitea namespace, src/index.ts); the API server is the in-cluster one, reached over https with the
+// mounted token and CA.
+
+export const GITEA_APP = 'gitea';
+export const GITEA_SECRET_NAMESPACE = 'gitea';
+export const GITEA_SECRET_NAME = 'gitea-oidc';
+export const K8S_API_DEFAULT = 'https://kubernetes.default.svc';
+export const K8S_TOKEN_FILE = '/var/run/secrets/kubernetes.io/serviceaccount/token';
+export const K8S_CA_FILE = '/var/run/secrets/kubernetes.io/serviceaccount/ca.crt';
+
+/** Gitea's OAuth2 callback for Zitadel; gitea's ROOT_URL is https://gitea.<domain> (apps/gitea/src/index.ts). */
+export const giteaRedirectUri = (giteaBase) => `${giteaBase}/user/oauth2/zitadel/callback`;
+
+/**
+ * The Secret to write. The data keys are the ones the gitea app reads (apps/gitea/src/index.ts);
+ * Secret.data values are base64 (core/v1 Secret, kubernetes.io API reference).
+ */
+export function giteaSecret(clientId, clientSecret) {
+  const keys = ['client-id', 'client-secret'];
+  const values = [clientId, clientSecret];
+  const data = Object.fromEntries(keys.map((key, i) => [key, Buffer.from(values[i], 'utf8').toString('base64')]));
+  return {
+    apiVersion: 'v1',
+    kind: 'Secret',
+    metadata: { name: GITEA_SECRET_NAME, namespace: GITEA_SECRET_NAMESPACE },
+    data,
+  };
+}
+
+/**
+ * The one Secret's resource path (read and replace) and its collection path (create).
+ */
+export const giteaSecretPath = `/api/v1/namespaces/${GITEA_SECRET_NAMESPACE}/secrets/${GITEA_SECRET_NAME}`;
+export const giteaSecretsPath = `/api/v1/namespaces/${GITEA_SECRET_NAMESPACE}/secrets`;
+
+/**
+ * Write the Secret: replace it when it is there, create it when it is not. PUT to the resource path
+ * replaces an existing Secret; for a missing one the API server answers 404, because the secret
+ * registry strategy refuses create on update (AllowCreateOnUpdate returns false, kubernetes v1.34.3
+ * pkg/registry/core/secret/strategy.go:72-74; the update path then returns NewNotFound,
+ * k8s.io/apiserver v0.34.3 pkg/registry/generic/registry/store.go:646-649). So after that 404 the
+ * Secret is created with a POST to the collection, which answers 409 when one is already there (API
+ * concepts, "API verbs"); that 409 throws, since only a concurrent writer could have created the
+ * Secret between the PUT and the POST.
+ */
+const writeGiteaSecret = async (k8s, clientId, clientSecret) => {
+  const body = giteaSecret(clientId, clientSecret);
+  const put = await k8sCall(k8s.api, 'PUT', giteaSecretPath, { ...k8s, body });
+  if (put.status !== 404) return; // 200: the Secret existed and is replaced
+  await k8sCall(k8s.api, 'POST', giteaSecretsPath, { ...k8s, body });
+};
+
+/**
+ * The Kubernetes connection for the gitea Secret, from the Job's service account mount (token and CA
+ * files, the in-cluster API server). Null without GITEA_BASE_URL: the gitea app is then not configured.
+ * The API URL and the file paths are env-overridable (the tests point them at their double).
+ */
+export function k8sContext(env) {
+  if (!env.GITEA_BASE_URL) return null;
+  // api, the CA bundle that verifies the server, and the service account token file that
+  // authenticates the requests (k8sCall). The token is read and trimmed; the file carries a newline.
+  const pairs = [
+    ['api', env.KUBERNETES_API_URL ?? K8S_API_DEFAULT],
+    ['ca', readFileSync(env.KUBERNETES_CA_FILE ?? K8S_CA_FILE)],
+    ['auth', readFileSync(env.KUBERNETES_TOKEN_FILE ?? K8S_TOKEN_FILE, 'utf8').trim()],
+  ];
+  return Object.fromEntries(pairs);
+}
+
+/**
+ * One request to the Kubernetes API server over https (the mounted CA verifies the server, the service
+ * account token authenticates). Unlike call(), a 404 is a result, not an error; any other status >= 300
+ * throws. Never puts the request body into an error message.
+ */
+function k8sCall(api, method, path, { auth, ca, body } = {}) {
+  const text = body === undefined ? '' : JSON.stringify(body);
+  const headers = { Accept: 'application/json' };
+  if (auth) headers.Authorization = `Bearer ${auth}`;
+  if (text) {
+    headers['Content-Type'] = 'application/json';
+    headers['Content-Length'] = Buffer.byteLength(text);
+  }
+  const url = new URL(path, api);
+  return new Promise((resolve, reject) => {
+    const req = https.request(url, { method, headers, ca }, (res) => {
+      let acc = '';
+      res.setEncoding('utf8');
+      res.on('data', (c) => (acc += c));
+      res.on('end', () => {
+        const status = res.statusCode ?? 0;
+        if (status >= 300 && status !== 404)
+          return reject(new Error(`${method} ${path}: HTTP ${status} ${acc.slice(0, 500)}`));
+        resolve({ status, body: acc ? JSON.parse(acc) : {} });
+      });
+    });
+    req.on('error', reject);
+    req.setTimeout(30_000, () => req.destroy(new Error(`${method} ${path}: timeout`)));
+    req.end(text);
+  });
+}
+
+/**
+ * The gitea OIDC app and its Kubernetes Secret. The client secret is never logged.
+ * The states of (app, Secret), and what each ends with — every one ends with the app and the Secret
+ * holding the same client id and a valid secret:
+ * - no app, no Secret: create the app; the creation response carries the secret, which goes straight
+ *   into the Secret (the PUT finds no Secret to replace — 404 — and the POST creates it).
+ * - no app, Secret present (the app was deleted in the console, or an earlier run wrote a Secret and
+ *   then failed): create the app; the old Secret holds the deleted app's credentials, and the PUT
+ *   replaces it (a POST would be rejected with 409 and every run would fail the same way).
+ * - app present, Secret missing (GET 404): nobody knows the app's secret any more, so regenerate it
+ *   (the response has only clientSecret; the clientId is the app's) and write the Secret.
+ * - app present, config differs: update the config (the secret stays), then the Secret check below.
+ * - app and Secret present: nothing changes.
+ */
+async function giteaApp(m, projectId, env, log, k8s) {
+  const config = oidcConfig(giteaRedirectUri(env.GITEA_BASE_URL));
+  const app = findApp(await m('POST', `/projects/${projectId}/apps/_search`, appQuery(GITEA_APP)), GITEA_APP);
+  if (!app) {
+    const res = await m('POST', `/projects/${projectId}/apps/oidc`, { name: GITEA_APP, ...config });
+    await writeGiteaSecret(k8s, res.clientId, res.clientSecret);
+    log(`oidc app ${GITEA_APP}: created, client id ${res.clientId}; secret ${GITEA_SECRET_NAMESPACE}/${GITEA_SECRET_NAME} written`);
+    return;
+  }
+  if (oidcDiffers(app.oidcConfig, config)) {
+    await m('PUT', `/projects/${projectId}/apps/${app.id}/oidc_config`, config);
+    log(`oidc app ${GITEA_APP}: updated, client id ${app.oidcConfig.clientId}`);
+  } else log(`oidc app ${GITEA_APP}: unchanged, client id ${app.oidcConfig.clientId}`);
+  const have = await k8sCall(k8s.api, 'GET', giteaSecretPath, k8s);
+  if (have.status !== 404) {
+    log(`secret ${GITEA_SECRET_NAMESPACE}/${GITEA_SECRET_NAME}: present`);
+    return;
+  }
+  const res = await m('POST', `/projects/${projectId}/apps/${app.id}/oidc_config/_generate_client_secret`, {});
+  await writeGiteaSecret(k8s, app.oidcConfig.clientId, res.clientSecret);
+  log(`oidc app ${GITEA_APP}: client secret regenerated, secret ${GITEA_SECRET_NAMESPACE}/${GITEA_SECRET_NAME} written`);
+}
+
 /** One request to the core Service with the public host as Host (fetch cannot set Host). */
 function call(api, host, method, path, { token, json, form } = {}) {
   const body = json !== undefined ? JSON.stringify(json) : form !== undefined ? new URLSearchParams(form).toString() : '';
@@ -373,7 +518,8 @@ export async function main(env = process.env, log = console.log) {
     } else log(`github link: user ${link.userId} already linked to ${link.githubLogin}`);
   }
 
-  if (env.OAUTH_BASE_URL) await appSignIn(api, host, token, env, log);
+  const k8s = k8sContext(env);
+  if (env.OAUTH_BASE_URL || k8s) await appSignIn(api, host, token, env, log, k8s);
 
   if (env.SMTP_HOST) {
     const want = smtpConfig(env.SMTP_HOST, env.SMTP_SENDER);
@@ -393,8 +539,8 @@ export async function main(env = process.env, log = console.log) {
   }
 }
 
-/** Project, roles, OIDC apps, the groups Action and role grants (homelab#204). Logs no secret. */
-async function appSignIn(api, host, token, env, log) {
+/** Project, roles, OIDC apps, the groups Action and role grants (homelab#204), and the gitea app. Logs no secret. */
+async function appSignIn(api, host, token, env, log, k8s = null) {
   const m = (method, path, json) => call(api, host, method, `/management/v1${path}`, { token, json });
 
   const want = projectSettings();
@@ -426,6 +572,8 @@ async function appSignIn(api, host, token, env, log) {
       log(`oidc app ${name}: updated, client id ${app.oidcConfig.clientId}`);
     } else log(`oidc app ${name}: unchanged, client id ${app.oidcConfig.clientId}`);
   }
+
+  if (env.GITEA_BASE_URL) await giteaApp(m, projectId, env, log, k8s);
 
   const body = actionBody(projectId);
   const action = findAction(await m('POST', '/actions/_search', actionQuery));

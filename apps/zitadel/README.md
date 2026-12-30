@@ -49,6 +49,11 @@ Purpose: single identity per person in the homelab — local login (password, pa
 | Actions for the groups claim | flow "Complement token" = `2`, triggers "Pre Userinfo creation" = `4`, "Pre access token creation" = `5`; `SetTriggerActions` replaces the trigger's action list; Zitadel calls the function named like the action; `ctx.v1.user.grants.grants[]` has `projectId` and `roles`; `api.v1.claims.setClaim` | <https://github.com/zitadel/zitadel/blob/v4.20.3/internal/domain/flow.go> (FlowType, TriggerType iota); management.proto SetTriggerActionsRequest (14398); <https://github.com/zitadel/zitadel/blob/v4.20.3/internal/actions/actions.go> (`vm.Get(name)`); <https://github.com/zitadel/zitadel/blob/v4.20.3/apps/docs/content/apis/actions/complement-token.mdx>; <https://github.com/zitadel/zitadel/blob/v4.20.3/apps/docs/content/apis/actions/objects.mdx> (user grant list) |
 | Service account rights for app sign-in | `IAM_OWNER` includes `project.create`/`write`, `project.role.write`, `project.app.write`, `org.action.write`, `org.flow.write`, `user.grant.write` | <https://github.com/zitadel/zitadel/blob/v4.20.3/cmd/defaults.yaml> (InternalAuthZ roles, IAM_OWNER) |
 | Configure Job image | `docker.io/library/node:24.22-alpine3.24@sha256:116b800c3754b440ee0aa3ed2f20f5bf3d99a554bfd9adeea09ea8017f6e85f5` (registry API, 2026-11-20) | <https://hub.docker.com/_/node> |
+| Regenerate an OIDC app client secret | `POST /management/v1/projects/{project_id}/apps/{app_id}/oidc_config/_generate_client_secret`; the response carries only `clientSecret` (no clientId), so the client id is the app's `oidcConfig.clientId`. Marked deprecated upstream in favour of the application service v2 GenerateClientSecret, but present and routable in v4.20.3. | <https://github.com/zitadel/zitadel/blob/v4.20.3/proto/zitadel/management.proto> (rpc RegenerateOIDCClientSecret at line 3932; RegenerateOIDCClientSecretRequest/Response at lines 10667-10680) |
+| Kubernetes Secret API | `GET /api/v1/namespaces/{namespace}/secrets/{name}` (read; 404 when missing); `PUT` at that resource path replaces an existing Secret but answers 404 when it is missing — the secret strategy refuses create on update (`AllowCreateOnUpdate() bool { return false }`); `POST /api/v1/namespaces/{namespace}/secrets` creates a missing Secret (409 when one is already there); `Secret.data` values are base64-encoded strings | <https://github.com/kubernetes/kubernetes/blob/v1.34.3/pkg/registry/core/secret/strategy.go> (lines 72-74) + <https://github.com/kubernetes/apiserver/blob/v0.34.3/pkg/registry/generic/registry/store.go> (lines 646-649: an update of a missing object returns NewNotFound, i.e. HTTP 404) + <https://kubernetes.io/docs/reference/using-api/api-concepts/> ("API verbs") |
+| RBAC API group of roleRef | a RoleBinding's `roleRef.apiGroup` is `rbac.authorization.k8s.io` (the examples on the RBAC guide set it there); the API server rejects a binding whose roleRef group is wrong | <https://kubernetes.io/docs/reference/access-authn-authz/rbac/> (RoleBinding examples) |
+| In-cluster API server access | the API server is the Service `kubernetes` in the default namespace, reachable at `kubernetes.default.svc` over https; the pod's service account token is at `/var/run/secrets/kubernetes.io/serviceaccount/token`, the CA bundle at `/var/run/secrets/kubernetes.io/serviceaccount/ca.crt` (verify the server against it) | <https://kubernetes.io/docs/tasks/run-application/access-api-from-pod/> |
+| CI RoleBinding rights | the homelab-apps CI may bind only ClusterRole `ci-access:homelab-apps:deployer`, and only in namespaces labelled `homelab/deployer=homelab-apps` (apps create their namespace with that label) | wiki `ci-access-rbac.md` (homelab-wiki) |
 
 ## GitHub identity provider and mail
 
@@ -95,11 +100,41 @@ no `admins`). The configure Job also sets up, idempotently:
 - Role grants from `zitadel:roleGrants` in `Pulumi.dev.yaml`: `[{ userId, roles }]`. A change runs the Job
   again. A user missing from the list keeps an existing grant; remove one in the console.
 
-The Job logs client ids, never client secrets. The secret from the app's creation is discarded.
+The Job logs client ids, never client secrets. The secret from the oauth2-proxy apps' creation is discarded
+(the gitea app's goes into a Kubernetes Secret, below).
 
 **Owner steps after the deploy (prepares step B, oauth2-proxy):** in the console, project `homelab-apps`,
 each app: generate a new client secret and store client id and secret in ESC `mrsimpson/homelab/dev` (names
 are fixed in step B). Grant roles by adding people to `zitadel:roleGrants`.
+
+## Gitea sign-in (implementation step 1)
+
+The Gitea platform (owner's goal 2026-12-29: sign in to Gitea with Zitadel). The configure Job also sets
+up, idempotently, the contract with the gitea app (apps/gitea, built separately):
+
+- One more OIDC web app named `gitea` in project `homelab-apps`, redirect URI
+  `https://gitea.<domain>/user/oauth2/zitadel/callback` (gitea's ROOT_URL is `https://gitea.<domain>`,
+  apps/gitea/src/index.ts), same settings as the oauth2-proxy apps: code flow plus refresh token,
+  `client_secret_basic`, `idTokenRoleAssertion` and `idTokenUserinfoAssertion` on. The two
+  oauth2-proxy apps are not touched.
+- The app's client id and secret go into the Kubernetes Secret `gitea-oidc` in namespace `gitea`, keys
+  `client-id` and `client-secret`. The write replaces the Secret with a `PUT` to its resource path,
+  or creates it with a `POST` to the collection when the PUT answers 404 (Secrets refuse create on
+  update), so every state of (app, Secret) ends with a consistent pair: no app → create it and write
+  the Secret from the creation response (a leftover Secret from a deleted app is replaced, not
+  rejected with 409); app but Secret missing → Zitadel returns the secret only at creation, so the Job
+  regenerates it (`RegenerateOIDCClientSecret`) and writes it; app and Secret both present → nothing
+  changes. The Job never logs the secret.
+- For that the Job runs as the ServiceAccount `zitadel-configure` in namespace `zitadel` with its token
+  mounted (`automountServiceAccountToken: true` for this Job only), and namespace `gitea` binds the
+  ClusterRole `ci-access:homelab-apps:deployer` to it (RoleBinding `zitadel-configure`). The homelab-apps
+  CI may only bind that ClusterRole, in namespaces labelled `homelab/deployer=homelab-apps` (wiki
+  `ci-access-rbac.md`); the gitea app creates its namespace with that label.
+- Deploy order: namespace `gitea` must exist (apps/gitea creates it) before this stack deploys, else the
+  RoleBinding creation fails. The script reaches the API server at `kubernetes.default.svc` over
+  https with the mounted token and CA (Node built-ins only); the API URL and the token/CA paths are env
+  (`GITEA_BASE_URL` enables the whole step, `KUBERNETES_API_URL`, `KUBERNETES_TOKEN_FILE`,
+  `KUBERNETES_CA_FILE` override the defaults, used by the tests).
 
 ## Deployment notes
 

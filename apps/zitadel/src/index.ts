@@ -721,7 +721,7 @@ const configureScript = readFileSync(path.join(__dirname, '..', 'configure', 'co
 // SMTP of the Mailpit app (apps/mailpit, Service mailpit-smtp); Zitadel needs host:port (command/smtp.go).
 const SMTP_HOST = 'mailpit-smtp.mailpit.svc.cluster.local:1025';
 // Raise to run the Job again without a script change (e.g. after rotating a value in ESC).
-const CONFIGURE_REVISION = 2;
+const CONFIGURE_REVISION = 3;
 // Zitadel users linked to their GitHub account (explicit, reviewable in PRs; Login V2 has no way to link
 // an IdP to an existing, verified user afterwards): [{ userId, githubId, githubLogin }].
 const githubLinks = JSON.stringify(cfg.getObject<unknown[]>('githubLinks') ?? []);
@@ -759,6 +759,31 @@ const fromIdpSecret = (name: string, key: string) => ({
   valueFrom: { secretKeyRef: { name: `${APP_NAME}-github-idp`, key } },
 });
 
+// ---------------------------------------------------------------------------
+// Kubernetes identity for the configure Job (Gitea platform step 1)
+// ---------------------------------------------------------------------------
+// The Job writes the gitea OIDC app's client id and secret into the Kubernetes Secret gitea-oidc in
+// namespace gitea (configure.mjs, giteaApp). For that it runs as the ServiceAccount below with its
+// token mounted, and namespace gitea binds the ClusterRole ci-access:homelab-apps:deployer to it:
+// the homelab-apps CI may only bind that ClusterRole, and only in namespaces labelled
+// homelab/deployer=homelab-apps (wiki ci-access-rbac.md); the gitea app creates its namespace with
+// that label, so it must exist before this stack deploys.
+const configureServiceAccount = new k8s.core.v1.ServiceAccount(`${APP_NAME}-configure`, {
+  metadata: { name: 'zitadel-configure', namespace: ns.metadata.name },
+}, { dependsOn: [ns] });
+
+const giteaOidcRoleBinding = new k8s.rbac.v1.RoleBinding('gitea-oidc', {
+  metadata: { name: 'zitadel-configure', namespace: 'gitea' },
+  roleRef: {
+    // The RBAC API group, rbac.authorization.k8s.io — the group of the RoleBinding itself
+    // (Kubernetes RBAC guide, RoleBinding examples; same as apps/gitea/src/index.ts:275).
+    apiGroup: 'rbac.authorization.k8s.io',
+    kind: 'ClusterRole',
+    name: 'ci-access:homelab-apps:deployer',
+  },
+  subjects: [{ kind: 'ServiceAccount', name: 'zitadel-configure', namespace: ns.metadata.name }],
+}, { dependsOn: [configureServiceAccount] });
+
 // A new name per script hash: Pulumi replaces the Job (and waits for it to complete) when the
 // script or CONFIGURE_REVISION changes; a completed Job is not run again otherwise.
 const configureJob = new k8s.batch.v1.Job(`${APP_NAME}-configure`, {
@@ -770,6 +795,10 @@ const configureJob = new k8s.batch.v1.Job(`${APP_NAME}-configure`, {
       spec: {
         restartPolicy: 'Never',
         enableServiceLinks: false,
+        // The Job's Kubernetes identity for the gitea Secret (see above); the token mount is what
+        // configure.mjs reads (K8S_TOKEN_FILE / K8S_CA_FILE).
+        serviceAccountName: configureServiceAccount.metadata.name,
+        automountServiceAccountToken: true,
         securityContext: { runAsNonRoot: true, runAsUser: 1000, runAsGroup: 1000 },
         containers: [{
           name: 'configure',
@@ -795,6 +824,9 @@ const configureJob = new k8s.batch.v1.Job(`${APP_NAME}-configure`, {
             // oauth2-proxy's callback host (homelab oauth2-proxy module); app sign-in, homelab#204.
             { name: 'OAUTH_BASE_URL', value: pulumi.interpolate`https://oauth.${domain}` },
             { name: 'ROLE_GRANTS', value: roleGrants },
+            // gitea's ROOT_URL (apps/gitea/src/index.ts); the Job configures the gitea OIDC app and
+            // writes its client id and secret into Secret gitea/gitea-oidc (Gitea platform step 1).
+            { name: 'GITEA_BASE_URL', value: pulumi.interpolate`https://gitea.${domain}` },
           ],
           volumeMounts: [{ name: 'script', mountPath: '/configure', readOnly: true }],
           resources: { requests: { cpu: '10m', memory: '64Mi' }, limits: { memory: '128Mi' } },
@@ -803,7 +835,7 @@ const configureJob = new k8s.batch.v1.Job(`${APP_NAME}-configure`, {
       },
     },
   },
-}, { dependsOn: [githubIdpSecret, configureConfigMap, app, setupJob], deleteBeforeReplace: true });
+}, { dependsOn: [githubIdpSecret, configureConfigMap, app, setupJob, configureServiceAccount, giteaOidcRoleBinding], deleteBeforeReplace: true });
 
 // ---------------------------------------------------------------------------
 // Exports
