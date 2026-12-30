@@ -235,12 +235,14 @@ describe('gitea sign-in, pure functions', () => {
     });
   });
 
-  it('paths: the one Secret is read and written at its resource path; no write to the collection', () => {
-    // PUT at the resource path is create-or-replace (API concepts, "API verbs": Kubernetes classifies
-    // a PUT as create or update based on the state of the existing object); POST to the collection
-    // would 409 on a Secret that is already there.
+  it('paths: the Secret is replaced at its resource path and created at the collection', () => {
+    // PUT at the resource path replaces an existing Secret; for a missing one the API server answers
+    // 404, because the secret strategy refuses create on update (AllowCreateOnUpdate returns false,
+    // kubernetes v1.34.3 pkg/registry/core/secret/strategy.go:72-74). The create is therefore a POST
+    // to the collection, which answers 409 only when the Secret is already there (API concepts,
+    // "API verbs").
     expect(cfg.giteaSecretPath).toBe('/api/v1/namespaces/gitea/secrets/gitea-oidc');
-    expect(cfg).not.toHaveProperty('giteaSecretsPath');
+    expect(cfg.giteaSecretsPath).toBe('/api/v1/namespaces/gitea/secrets');
   });
 
   it('k8sContext: null without GITEA_BASE_URL; the in-cluster defaults, the files env-overridable', () => {
@@ -389,14 +391,19 @@ describe('a run against an admin API double', () => {
           if (req.headers.authorization !== 'Bearer k8s-token') return json(401, { kind: 'Status' });
           if (req.method === 'GET' && req.url === cfg.giteaSecretPath)
             return k8s.secret ? json(200, k8s.secret) : json(404, { kind: 'Status', status: 'Failure', reason: 'NotFound' });
-          // PUT at the resource path: create or replace, as the API server does (API concepts, "API verbs").
+          // PUT at the resource path replaces an existing Secret; for a missing one it answers 404,
+          // as the API server does: the secret strategy refuses create on update (AllowCreateOnUpdate
+          // returns false, kubernetes v1.34.3 pkg/registry/core/secret/strategy.go:72-74; the update
+          // path returns NewNotFound, k8s.io/apiserver v0.34.3
+          // pkg/registry/generic/registry/store.go:646-649).
           if (req.method === 'PUT' && req.url === cfg.giteaSecretPath) {
-            const existed = k8s.secret !== null;
+            if (!k8s.secret) return json(404, { kind: 'Status', status: 'Failure', reason: 'NotFound' });
             k8s.secret = JSON.parse(body);
-            return json(existed ? 200 : 201, k8s.secret);
+            return json(200, k8s.secret);
           }
-          // POST to the collection, as the API server does: 409 when the Secret already exists.
-          if (req.method === 'POST' && req.url === '/api/v1/namespaces/gitea/secrets') {
+          // POST to the collection creates a missing Secret (201); 409 when one is already there
+          // (API concepts, "API verbs").
+          if (req.method === 'POST' && req.url === cfg.giteaSecretsPath) {
             if (k8s.secret) return json(409, { kind: 'Status', status: 'Failure', reason: 'AlreadyExists' });
             k8s.secret = JSON.parse(body);
             return json(201, k8s.secret);
@@ -489,9 +496,13 @@ describe('a run against an admin API double', () => {
     expect(log).toContain('oidc app oauth2-proxy-users: unchanged, client id app-1@homelab-apps');
     expect(log).toContain('oidc app oauth2-proxy-developers: unchanged, client id app-2@homelab-apps');
     expect(state.apps.map((a) => a.oidcConfig.redirectUris)).toContainEqual(['https://gitea.example.org/user/oauth2/zitadel/callback']);
-    // One PUT of the Secret to its resource path (the double created it: it did not exist),
-    // with the creation response\u2019s client id and secret.
-    expect(k8s.seen.map((s) => `${s.method} ${s.path}`)).toEqual([`PUT ${cfg.giteaSecretPath}`]);
+    // The Secret did not exist: the PUT to its resource path answered 404 (the double, like the API
+    // server, refuses create on update) and the POST to the collection created it, with the creation
+    // response\u2019s client id and secret. If the write went back to PUT alone, the double would have
+    // written nothing and the assertions below would fail.
+    expect(k8s.seen.map((s) => `${s.method} ${s.path}`)).toEqual([
+      `PUT ${cfg.giteaSecretPath}`, `POST ${cfg.giteaSecretsPath}`,
+    ]);
     expect(k8s.seen.every((s) => s.auth === 'Bearer k8s-token')).toBe(true);
     const written = k8s.secret;
     expect(written.metadata).toEqual({ name: 'gitea-oidc', namespace: 'gitea' });
@@ -520,7 +531,11 @@ describe('a run against an admin API double', () => {
     expect(log.some((l) => l.includes('client secret regenerated') && l.includes('gitea/gitea-oidc written'))).toBe(true);
     expect(seen.filter((s) => s.path.endsWith('/oidc_config/_generate_client_secret')).map((s) => s.path))
       .toEqual(['/management/v1/projects/p-1/apps/app-3/oidc_config/_generate_client_secret']);
-    expect(k8s.seen.map((s) => `${s.method} ${s.path}`)).toEqual([`GET ${cfg.giteaSecretPath}`, `PUT ${cfg.giteaSecretPath}`]);
+    // The Secret is missing: the PUT to its resource path answers 404 and the POST creates it, as in
+    // the fresh install.
+    expect(k8s.seen.map((s) => `${s.method} ${s.path}`)).toEqual([
+      `GET ${cfg.giteaSecretPath}`, `PUT ${cfg.giteaSecretPath}`, `POST ${cfg.giteaSecretsPath}`,
+    ]);
     const written = k8s.secret;
     expect(Buffer.from(written.data['client-id'], 'base64').toString()).toBe('app-3@homelab-apps');
     expect(Buffer.from(written.data['client-secret'], 'base64').toString()).toBe('regenerated-1');
@@ -528,9 +543,9 @@ describe('a run against an admin API double', () => {
   });
 
   it('gitea: no app but the Secret present (the app was deleted in the console) \u2014 the old Secret is replaced, not rejected with 409', async () => {
-    // The state a POST could not handle: the app is gone while Secret gitea/gitea-oidc still holds
-    // the deleted app\u2019s credentials. The write is a create-or-replace PUT, so the run ends with
-    // a consistent pair instead of failing on 409 on every later run.
+    // The state a create-only write could not handle: the app is gone while Secret gitea/gitea-oidc
+    // still holds the deleted app\u2019s credentials. The Secret exists, so the PUT replaces it (200,
+    // no POST) and the run ends with a consistent pair instead of failing on 409 on every later run.
     k8s.secret = {
       apiVersion: 'v1', kind: 'Secret',
       metadata: { name: 'gitea-oidc', namespace: 'gitea' },

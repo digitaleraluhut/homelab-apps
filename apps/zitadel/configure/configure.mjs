@@ -335,17 +335,27 @@ export function giteaSecret(clientId, clientSecret) {
 }
 
 /**
- * The one Secret's resource path. Written with PUT: the API server classifies a PUT as create or
- * update based on the state of the existing object (API concepts, "API verbs"), so one call writes
- * the Secret whether it exists or not. POST to the collection would be rejected with 409 when a
- * Secret is already there (a stale one from a deleted app), and every later run would fail the same
- * way.
+ * The one Secret's resource path (read and replace) and its collection path (create).
  */
 export const giteaSecretPath = `/api/v1/namespaces/${GITEA_SECRET_NAMESPACE}/secrets/${GITEA_SECRET_NAME}`;
+export const giteaSecretsPath = `/api/v1/namespaces/${GITEA_SECRET_NAMESPACE}/secrets`;
 
-/** Write the Secret: PUT to its resource path, create or replace (see giteaSecretPath). */
-const writeGiteaSecret = (k8s, clientId, clientSecret) =>
-  k8sCall(k8s.api, 'PUT', giteaSecretPath, { ...k8s, body: giteaSecret(clientId, clientSecret) });
+/**
+ * Write the Secret: replace it when it is there, create it when it is not. PUT to the resource path
+ * replaces an existing Secret; for a missing one the API server answers 404, because the secret
+ * registry strategy refuses create on update (AllowCreateOnUpdate returns false, kubernetes v1.34.3
+ * pkg/registry/core/secret/strategy.go:72-74; the update path then returns NewNotFound,
+ * k8s.io/apiserver v0.34.3 pkg/registry/generic/registry/store.go:646-649). So after that 404 the
+ * Secret is created with a POST to the collection, which answers 409 when one is already there (API
+ * concepts, "API verbs"); that 409 throws, since only a concurrent writer could have created the
+ * Secret between the PUT and the POST.
+ */
+const writeGiteaSecret = async (k8s, clientId, clientSecret) => {
+  const body = giteaSecret(clientId, clientSecret);
+  const put = await k8sCall(k8s.api, 'PUT', giteaSecretPath, { ...k8s, body });
+  if (put.status !== 404) return; // 200: the Secret existed and is replaced
+  await k8sCall(k8s.api, 'POST', giteaSecretsPath, { ...k8s, body });
+};
 
 /**
  * The Kubernetes connection for the gitea Secret, from the Job's service account mount (token and CA
@@ -401,7 +411,7 @@ function k8sCall(api, method, path, { auth, ca, body } = {}) {
  * The states of (app, Secret), and what each ends with — every one ends with the app and the Secret
  * holding the same client id and a valid secret:
  * - no app, no Secret: create the app; the creation response carries the secret, which goes straight
- *   into the Secret (the PUT creates it).
+ *   into the Secret (the PUT finds no Secret to replace — 404 — and the POST creates it).
  * - no app, Secret present (the app was deleted in the console, or an earlier run wrote a Secret and
  *   then failed): create the app; the old Secret holds the deleted app's credentials, and the PUT
  *   replaces it (a POST would be rejected with 409 and every run would fail the same way).
