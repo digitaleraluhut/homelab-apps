@@ -5,4 +5,4 @@ config:
   tonspur:spotifyClientId: 896fd06275564854a10b16599bfe620d
   # Built in https://github.com/mrsimpson/tonspur. Renovate tracks :*Image: keys and merges new
   # versions of our own images automatically, which deploys them.
-  tonspur:webImage: ghcr.io/mrsimpson/tonspur:1.0.5@sha256:f548a233bfbcdc0078a5dd3d43f612a2b023f7c33204d95a9f324d4e1b54fe1f
+  tonspur:webImage: ghcr.io/mrsimpson/tonspur:1.0.7@sha256:21b260946a9b89a5705e90390fbf5edcd434c2dea3b592c7921d12e85f538301
